@@ -1,0 +1,22 @@
+{
+  "id": "acme-labs/quantum-7b-base",
+  "author": "acme-labs",
+  "sha": "1111111111111111111111111111111111111111",
+  "createdAt": "2025-08-12T10:00:00.000Z",
+  "lastModified": "2025-12-01T10:00:00.000Z",
+  "private": false,
+  "gated": false,
+  "downloads": 42000,
+  "likes": 120,
+  "library_name": "transformers",
+  "pipeline_tag": "text-generation",
+  "tags": [
+    "text-generation",
+    "conversational",
+    "safetensors",
+    "base_model:acme-labs/quantum-base"
+  ],
+  "cardData": {
+    "license": "apache-2.0"
+  }
+}

@@ -7,6 +7,7 @@ test("hash routes map to known views", () => {
   assert.equal(parseHash("").name, "overview");
   assert.equal(parseHash("#/aibom").name, "aibom");
   assert.equal(parseHash("#/selection").name, "selection");
+  assert.equal(parseHash("#/derisk").name, "derisk");
 });
 
 test("unknown paths fall back to the overview instead of rendering nothing", () => {

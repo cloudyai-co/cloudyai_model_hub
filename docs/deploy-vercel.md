@@ -43,7 +43,7 @@ Replace `https://your-deployment.vercel.app` with your URL.
 
 ```bash
 curl -s https://your-deployment.vercel.app/api/health
-# {"status":"ok","version":"0.2.0"}
+# {"status":"ok","version":"0.3.0"}
 
 curl -sI https://your-deployment.vercel.app/ | grep -i "content-security-policy\|x-content-type"
 curl -s "https://your-deployment.vercel.app/api/aibom/generate?model=HuggingFaceH4/zephyr-7b-beta" | head -c 300

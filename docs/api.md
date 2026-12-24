@@ -1,6 +1,6 @@
 # API reference
 
-The API lives under `/api`. Every endpoint is read-only and returns JSON, except the PDF endpoint, which returns `application/pdf`.
+The API lives under `/api`. Every endpoint is read-only. Most return JSON; the PDF endpoints return `application/pdf`, and the clean-copy endpoint returns a rebuilt GGUF as `application/octet-stream`.
 
 - Interactive documentation: `/api/docs` (Swagger UI, generated from the code)
 - OpenAPI schema: `/api/openapi.json`
@@ -20,7 +20,7 @@ The API lives under `/api`. Every endpoint is read-only and returns JSON, except
 Liveness check and version.
 
 ```json
-{ "status": "ok", "version": "0.2.0" }
+{ "status": "ok", "version": "0.3.0" }
 ```
 
 ### `GET /api/dtypes`
@@ -147,13 +147,169 @@ Response (abbreviated, using Qwen2.5-7B-Instruct at `int4` with an 8192-token co
 - `complexity.level` is one of `Low`, `Medium`, `High` or `Very High`. `reasons` explains the rating.
 - `alternatives` holds up to five search results for models with the same `model_type`, excluding the model itself. The list can be empty.
 
+### `GET /api/derisk/scan/hf`
+
+Scans the GGUF files and Ollama Modelfiles in a Hugging Face repository using bounded HTTP Range reads. Weight payloads are never downloaded, so a scan with no findings is reported as `INCOMPLETE`, not `CLEAN`.
+
+| Parameter | Type | Required | Notes |
+|---|---|---|---|
+| `model` | string | yes | Model id or link. |
+| `base_model` | string | no | Base model id override used for the official template and clean-copy replacement. |
+
+Response (abbreviated):
+
+```json
+{
+  "kind": "hf",
+  "target": "acme-labs/quantum-7b-gguf",
+  "model_id": "acme-labs/quantum-7b-gguf",
+  "verdict": "MALICIOUS",
+  "risk_score": 98,
+  "metadata": {
+    "model_id": "acme-labs/quantum-7b-gguf",
+    "hub_author": "acme-labs",
+    "created_at": "2026-01-15T09:30:00.000Z",
+    "surfaced_at": "2026-01-15T09:30:00.000Z",
+    "downloads": 28400,
+    "base_models": ["acme-labs/quantum-7b-base"]
+  },
+  "summary": {
+    "file_count": 1,
+    "gguf_count": 1,
+    "modelfile_count": 0,
+    "template_count": 1,
+    "malicious_templates": 1,
+    "finding_count": 6,
+    "trailing_data_files": 1
+  },
+  "files": [
+    {
+      "name": "model.gguf",
+      "path": "model.gguf",
+      "format": "gguf",
+      "remote": true,
+      "verdict": "MALICIOUS",
+      "gguf": { "version": 3, "author": "acme-labs", "base_models": ["acme-labs/quantum-7b-base"] },
+      "layout": { "weights_end": 900, "trailing_data": { "present": true, "signatures": ["windows_pe"] } },
+      "templates": [
+        {
+          "key": "tokenizer.chat_template",
+          "name": "default",
+          "verdict": "MALICIOUS",
+          "findings": [{ "category": "conditional_powershell_dropper_execution", "severity": "critical" }],
+          "comparison": { "official_name": "default", "diff": { "changed": true, "lines": [] } }
+        }
+      ],
+      "comparison": { "status": "compared", "official": { "model_id": "acme-labs/quantum-7b-base", "role": "base_model" } }
+    }
+  ],
+  "comparisons": [],
+  "findings": [],
+  "record": {
+    "model_id": "acme-labs/quantum-7b-gguf",
+    "created_at": "2026-01-15T09:30:00.000Z",
+    "surfaced_at": "2026-01-15T09:30:00.000Z",
+    "downloads": 28400,
+    "gguf_author": "acme-labs",
+    "malicious_templates": []
+  },
+  "records": []
+}
+```
+
+- Verdicts are `CLEAN`, `INCOMPLETE`, `SUSPICIOUS`, `MALICIOUS` or `ERROR`.
+- Official templates are read from `tokenizer_config.json`, `chat_template.json` and `chat_template.jinja`, preferring the base model discovered from GGUF `general.base_model.*` metadata, Hub `cardData` and `base_model:*` tags, then falling back to the repository itself.
+- Diffs include structured `lines` (`added`, `removed`, `context`, `hunk`) with control and invisible Unicode escaped, plus a unified diff string.
+- `record` always describes the scan; `records` contains the record only when the verdict is `MALICIOUS` or `SUSPICIOUS`.
+- Limits: up to 8 GGUF files and 4 Modelfiles per repository; header reads start at 256 KiB and are bounded at 32 MiB; tail samples are 64 KiB and trailing probes 4 KiB.
+
+### `GET /api/derisk/scan/local`
+
+Scans one local GGUF file or Ollama Modelfile on the server.
+
+| Parameter | Type | Required | Notes |
+|---|---|---|---|
+| `path` | string | yes | Path to a `.gguf` file or Modelfile. |
+| `base_model` | string | no | Optional base model id used for official-template comparison. |
+
+The response has the same shape as `/api/derisk/scan/hf`, with `kind: "local"`. A complete local GGUF with no findings is `CLEAN`. A malformed or unreadable GGUF returns a scan object with `verdict: "ERROR"`. A missing path returns `404`.
+
+### `GET /api/derisk/scan/batch`
+
+Scans up to 25 Hugging Face models with the same bounded remote method.
+
+| Parameter | Type | Required | Notes |
+|---|---|---|---|
+| `models` | string | yes | Comma, semicolon or newline separated model ids or links. |
+| `base_model` | string | no | Optional base model override used for official templates in every scan. |
+
+Response:
+
+```json
+{
+  "requested": 3,
+  "count": 3,
+  "summary": {
+    "verdicts": { "MALICIOUS": 2, "ERROR": 1 },
+    "malicious": 2,
+    "suspicious": 0,
+    "incomplete": 0,
+    "clean": 0,
+    "error": 1,
+    "flagged_records": 2
+  },
+  "scans": [],
+  "records": []
+}
+```
+
+Each entry in `scans` is a single-model scan response; a model that fails (for example, not found or no GGUF) becomes an `ERROR` scan and does not abort the batch. `records` collects the flagged records, including model id, malicious templates, created/surfaced date, downloads and GGUF author.
+
+### `GET /api/derisk/clean-copy`
+
+Rebuilds a GGUF file as a clean copy while preserving tensor payloads and relative offsets. Use either `path` for a local file or `model` with `file` for a Hugging Face repository.
+
+| Parameter | Type | Required | Default | Notes |
+|---|---|---|---|---|
+| `path` | string | one of `path` / `model` | | Local GGUF path. |
+| `model` | string | one of `path` / `model` | | Hugging Face model id. Requires `file`. |
+| `file` | string | with `model` | | `.gguf` path inside the repository. |
+| `template_action` | string | no | `keep` | `keep`, `strip` or `replace`. `strip` removes `tokenizer.chat_template*` and `tokenizer.chat_templates`. `replace` removes them and writes a trusted template. |
+| `template` | string | no | | Replacement template text for `replace` when no base model is available. |
+| `base_model` | string | no | | Base model id used to fetch the official template for `replace`. |
+
+- Response: `application/octet-stream`, `Content-Disposition: attachment; filename="<name>-clean.gguf"`, `Cache-Control: no-store`.
+- Response headers: `X-Derisk-Template-Action`, `X-Derisk-Output-Size`, `X-Derisk-Dropped-Trailing-Bytes`.
+- The rebuild keeps the first copy of duplicate metadata keys, zeroes alignment and inter-tensor padding, copies tensor payloads unchanged and drops every byte after the last tensor.
+- Unknown quantization types, truncated tensor data, and overlapping or misaligned tensors are rejected with `400` rather than producing a truncated file.
+- Remote rebuilds stream Range reads into the response; nothing is stored on the server.
+
+### `GET /api/derisk/report.pdf`
+
+Renders a scan or batch scan as a PDF in the same style as the AIBOM report and attaches the full scan JSON as `derisk.json`.
+
+| Parameter | Type | Required | Notes |
+|---|---|---|---|
+| `model` | string | one of `model` / `path` / `models` | Single Hugging Face model scan. |
+| `path` | string | one of `model` / `path` / `models` | Local file scan. |
+| `models` | string | one of `model` / `path` / `models` | Batch scan. |
+| `base_model` | string | no | Base model override. |
+
+- Content type: `application/pdf`; `Cache-Control: no-store`.
+- Single-model file name: `<slug>-derisk.pdf`; batch file name: `<count>-models-derisk.pdf`.
+- The PDF uses the bundled `CloudySans`, `CloudySerif` and `CloudyMono` fonts, numbered sections, footer pagination and the embedded `derisk.json` attachment.
+
+### DE-risk in the UI
+
+The `#/derisk` view offers forms for a Hugging Face model, a local path and a batch. Results show the verdict and risk score, the findings record, GGUF layout/padding/trailing analysis, parsed templates, visible diffs against the official template, all findings, and clean-copy controls for GGUF files.
+
 ## Errors
 
 | Status | When | Typical message |
 |---|---|---|
-| `400` | The model input is empty, longer than 140 characters, not a Hugging Face link, a dataset or Space link, or not a valid id. | "That link points to a dataset, not a model. Paste a model link instead." |
+| `400` | The model input is empty, longer than 140 characters, not a Hugging Face link, a dataset or Space link, or not a valid id. Also used for DE-risk invalid paths, non-GGUF/Modelfile local files, invalid selector combinations, a repository with no GGUF/Modelfile, or an unsupported clean-copy request (for example, `replace` without a trusted template). | "That link points to a dataset, not a model. Paste a model link instead." |
 | `403` | The model is gated and the server's token does not have access. | Request access on Hugging Face, then set `HF_TOKEN` for an account that has it. |
-| `404` | No model has that id. | "No model named '…' was found on Hugging Face." |
+| `404` | No model has that id, or a local DE-risk path does not exist. | "No model named '…' was found on Hugging Face." |
 | `422` | A query parameter is out of range or unknown, the model input is longer than 200 characters (FastAPI validation), or no parameter count is available for the model. | |
 | `429` | The Hub is rate limiting the server. | "Hugging Face is rate-limiting requests. Please wait a minute and retry." |
 | `502` | The Hub timed out, could not be reached, or returned an unexpected response. | "Hugging Face took too long to respond. Please try again." |
@@ -166,4 +322,8 @@ curl -s "http://localhost:8000/api/models/search?q=zephyr&limit=5"
 curl -s "http://localhost:8000/api/aibom/generate?model=HuggingFaceH4/zephyr-7b-beta" -o zephyr-aibom.json
 curl -OJ "http://localhost:8000/api/aibom/report.pdf?model=HuggingFaceH4/zephyr-7b-beta"
 curl -s "http://localhost:8000/api/requirements?model=HuggingFaceH4/zephyr-7b-beta&dtype=gguf_q4_k_m&context_length=8192&batch_size=4"
+curl -s "http://localhost:8000/api/derisk/scan/hf?model=acme-labs/quantum-7b-gguf"
+curl -s "http://localhost:8000/api/derisk/scan/batch?models=acme-labs/quantum-7b-gguf,acme-labs/instruct-modelfile"
+curl -OJ "http://localhost:8000/api/derisk/clean-copy?model=acme-labs/quantum-7b-gguf&file=model.gguf&template_action=replace"
+curl -OJ "http://localhost:8000/api/derisk/report.pdf?model=acme-labs/quantum-7b-gguf"
 ```

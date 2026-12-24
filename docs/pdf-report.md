@@ -1,6 +1,12 @@
 # PDF report
 
-The PDF report is a human-readable version of the AIBOM. It is meant for a compliance or procurement file: you can print it, sign it, and keep it next to the model it describes. The machine-readable BOM is attached inside the same file.
+CloudyAI Model Hub renders two report families with the same fonts, palette and layout conventions: the
+AIBOM report for one model, and the DE-risk report for a GGUF/Modelfile/template scan. Each report is a
+human-readable version of a machine-readable JSON document, and that JSON is attached inside the PDF.
+
+## The AIBOM report
+
+The AIBOM report is meant for a compliance or procurement file: you can print it, sign it, and keep it next to the model it describes. The machine-readable BOM is attached inside the same file.
 
 ## Getting the report
 
@@ -70,3 +76,28 @@ A fully documented model (the test fixture Nimbus) renders to four pages in abou
 - The report describes public metadata. It does not check the model's behaviour, safety or training data.
 - Long model cards are shortened in the PDF. The embedded JSON keeps more of the text, up to the limits in [aibom-mapping.md](aibom-mapping.md#the-model-component).
 - The layout is designed for A4 paper.
+
+## De-risk PDF report
+
+`GET /api/derisk/report.pdf` accepts one of `model` (Hugging Face scan), `path` (local file scan) or
+`models` (batch scan), plus an optional `base_model`.
+
+| Part | Contents |
+|---|---|
+| **Cover** | Target name, verdict, risk score (0 to 100) and ruler, key facts (kind, files, templates, findings, downloads, GGUF author, base model), scan time, contents and attachment note. Batch reports show verdict counts and flagged records. |
+| **01 Scan summary** | Target, verdict, risk, scanned time, Hub/GGUF authors, created/surfaced dates, downloads, base models, counts and scan notes. |
+| **02 Files and GGUF layout** | Per-file table (format, verdict, risk, size, SHA-256) and GGUF facts (version, alignment, tensors/metadata, quantization, author, architecture, duplicate keys, completeness); Modelfile facts too. |
+| **03 Chat templates** | Every embedded template with key, name, verdict, risk, SHA-256 and a visible text preview (up to 500 characters in the PDF; full text in JSON). |
+| **04 Official template comparison** | Official model, role, source files, then per-template diffs. Added lines are marked `+` in green, removed lines `-` in red, hunks in orange, context in grey; hidden characters are already escaped by the diff. Every diff line is shown in the PDF, the web view and the embedded JSON. |
+| **05 Findings** | Severity, category, file, location, description and snippet. Up to 60 findings appear in the PDF; all are in the JSON. |
+| **06 Trailing data and padding** | Weights end, alignment padding and gap totals, non-zero counts, trailing length, signatures, preview and the remote-sampling caveat. |
+| **07 Findings record** | Model id, target, verdict, created/surfaced date, downloads, Hub author, GGUF author, flagged files and a table of malicious/suspicious templates with captured previews. |
+| **08 Clean copy and verification** | How to rebuild and re-scan a clean copy, the meaning of `INCOMPLETE`, GGUF Radar attribution (MIT code; CC BY 4.0 rules/assets) and the technical-scan disclaimer. |
+
+- Content type: `application/pdf`; `Cache-Control: no-store`.
+- Download names: single scan `<model-or-file-slug>-derisk.pdf`; batch `<count>-models-derisk.pdf`.
+- The complete scan JSON is attached as `derisk.json` (also for batch reports).
+- The fonts, palette, A4 geometry, numbered sections, footer pagination and footer reminder
+  ("Verify before compliance use") match the AIBOM report. Only the bundled CloudyAI fonts are embedded.
+- Not legal advice, a guarantee of model safety or a certification. See [derisk.md](derisk.md) for the
+  full scan method and limitations.

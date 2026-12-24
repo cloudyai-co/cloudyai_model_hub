@@ -1,0 +1,1517 @@
+"""DE-risk: scan local or remote GGUF files and Ollama Modelfiles for hidden template payloads.
+
+Scans are mostly structural. Local GGUF files are checked in place (header, metadata, padding,
+gaps and trailing bytes) and restarted as clean copies without touching tensor weights. Remote
+Hugging Face repositories are inspected with bounded Range reads: the beginning of each GGUF
+file for metadata/templates and samples from the end for trailing data. Weights are never
+downloaded during a scan, so a clean remote result is reported as ``INCOMPLETE`` rather than
+``CLEAN``.
+"""
+
+from __future__ import annotations
+
+import re
+import struct
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from . import gguf, hf_client
+from .derisk_diff import compare_templates, diff_templates, template_sha256
+from .derisk_layout import (
+    TAIL_SCAN_BYTES,
+    analyze_local_layout,
+    analyze_remote_layout,
+    safe_preview,
+)
+from .modelfile import is_modelfile_name, looks_like_modelfile, scan_modelfile
+from .template_scan import analyze_template, risk_from_findings
+
+REMOTE_HEADER_CHUNK = 256 * 1024
+REMOTE_HEADER_MAX = 32 * 1024 * 1024
+REMOTE_TRAILING_SAMPLE = 4096
+REMOTE_COPY_CHUNK = 8 * 1024 * 1024
+MAX_REMOTE_GGUF_FILES = 8
+MAX_REMOTE_MODELFILES = 4
+MAX_BATCH_MODELS = 25
+MAX_LOCAL_MODELFILE_BYTES = 2 * 1024 * 1024
+MAX_TEMPLATE_TEXT = 200_000
+MAX_RECORD_TEMPLATE_TEXT = 50_000
+MAX_TREE_TAGS = 30
+
+_SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+_TEMPLATE_ACTIONS = {"keep", "strip", "replace"}
+_TEMPLATE_KEY_RE = re.compile(r"^tokenizer\.chat_template(?:$|\.)")
+_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+class DeriskError(ValueError):
+    """Input or file problem that should be shown to the caller."""
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _sort_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(
+        findings,
+        key=lambda f: (
+            _SEVERITY_ORDER.get(str(f.get("severity", "info")), 5),
+            int(f.get("line") or 0),
+            str(f.get("category", "")),
+            str(f.get("template_key", "")),
+        ),
+    )
+
+
+def _dedupe_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: set[tuple[Any, ...]] = set()
+    unique: list[dict[str, Any]] = []
+    for finding in _sort_findings(findings):
+        identity = (
+            finding.get("file"),
+            finding.get("template_key"),
+            finding.get("category"),
+            str(finding.get("matched", "")).lower(),
+            finding.get("conditional"),
+            finding.get("line"),
+            finding.get("offset"),
+        )
+        if identity in seen:
+            continue
+        seen.add(identity)
+        unique.append(finding)
+    return unique
+
+
+def _template_keys(info: gguf.GGUFInfo) -> set[str]:
+    keys: set[str] = set()
+    for entry in info.kv_entries:
+        if entry.key == "tokenizer.chat_templates" or _TEMPLATE_KEY_RE.match(entry.key):
+            keys.add(entry.key)
+    return keys
+
+
+def _gguf_author(metadata: dict[str, Any]) -> str | None:
+    for key in ("general.author", "general.organization", "general.creator", "general.maintainer"):
+        value = metadata.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def _base_models_from_gguf(metadata: dict[str, Any]) -> list[str]:
+    candidates: list[str] = []
+    count = metadata.get("general.base_model.count")
+    indexes: list[int] = []
+    if isinstance(count, int) and count > 0:
+        indexes = list(range(min(count, 8)))
+    else:
+        for key in metadata:
+            match = re.match(r"^general\.base_model\.(\d+)\.", key)
+            if match:
+                index = int(match.group(1))
+                if index not in indexes:
+                    indexes.append(index)
+        indexes = sorted(indexes)[:8]
+        if not indexes and any(key.startswith("general.base_model") for key in metadata):
+            indexes = [-1]
+    for index in indexes:
+        prefix = "general.base_model" if index < 0 else f"general.base_model.{index}"
+        organization = metadata.get(f"{prefix}.organization")
+        name = metadata.get(f"{prefix}.name")
+        url = metadata.get(f"{prefix}.repo_url") or metadata.get(f"{prefix}.url")
+        raw: str | None = None
+        if isinstance(url, str) and url.strip():
+            raw = url.strip()
+        elif (
+            isinstance(organization, str) and organization.strip() and isinstance(name, str) and name.strip()
+        ):
+            raw = f"{organization.strip()}/{name.strip()}"
+        elif isinstance(name, str) and name.strip():
+            raw = name.strip()
+        if raw:
+            candidates.append(raw)
+    return _normalize_candidates(candidates, None)
+
+
+def _normalize_candidates(candidates: list[Any], exclude: str | None) -> list[str]:
+    normalized: list[str] = []
+    for raw in candidates:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        text = raw.strip()
+        # Hub tags look like base_model:finetune:org/name or base_model:org/name.
+        if text.startswith("base_model:"):
+            text = text.split(":", 1)[1]
+            while text.split(":", 1)[0] in {"finetune", "quantized", "adapter", "merge"}:
+                text = text.split(":", 1)[1] if ":" in text else ""
+        if not text or text.lower() in {"true", "false"}:
+            continue
+        try:
+            model_id = hf_client.normalize_model_id(text)
+        except ValueError:
+            continue
+        if exclude and model_id == exclude:
+            continue
+        if model_id not in normalized:
+            normalized.append(model_id)
+    return normalized
+
+
+def _base_models_from_hub_info(info: dict[str, Any], model_id: str | None = None) -> list[str]:
+    raw: list[Any] = []
+    card = info.get("cardData")
+    if isinstance(card, dict):
+        raw.append(card.get("base_model"))
+        raw.append(card.get("baseModel"))
+    raw.append(info.get("base_model"))
+    raw.append(info.get("baseModel"))
+    tags = info.get("tags")
+    if isinstance(tags, list):
+        for tag in tags:
+            if isinstance(tag, str) and tag.lower().startswith("base_model:"):
+                raw.append(tag)
+    expanded: list[Any] = []
+    for item in raw:
+        if isinstance(item, list):
+            expanded.extend(item)
+        elif isinstance(item, dict):
+            expanded.append(item.get("id") or item.get("name") or item.get("modelId"))
+        else:
+            expanded.append(item)
+    return _normalize_candidates(expanded, model_id)
+
+
+async def resolve_official(
+    *,
+    repository: str | None,
+    base_candidates: list[str],
+    override_base: str | None = None,
+    token: str | None = None,
+) -> dict[str, Any]:
+    """Find the official tokenizer chat template(s) from a base model or the repository itself."""
+    candidates: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def add(role: str, model_id: str) -> None:
+        if model_id in seen:
+            return
+        seen.add(model_id)
+        candidates.append((role, model_id))
+
+    if override_base:
+        override = hf_client.normalize_model_id(override_base)
+        add("override", override)
+    for candidate in base_candidates:
+        try:
+            add("base_model", hf_client.normalize_model_id(candidate))
+        except ValueError:
+            continue
+    if repository:
+        try:
+            normalized_repo = hf_client.normalize_model_id(repository)
+        except ValueError:
+            normalized_repo = repository
+        add("model" if not candidates else "repository", normalized_repo)
+
+    queried: list[dict[str, Any]] = []
+    for role, candidate_id in candidates:
+        result = await hf_client.fetch_tokenizer_templates(candidate_id, token)
+        queried.append(
+            {
+                "model_id": candidate_id,
+                "role": role,
+                "found": bool(result.get("found")),
+                "files": list(result.get("files") or []),
+            }
+        )
+        if result.get("found"):
+            return {
+                **result,
+                "role": role,
+                "queried": queried,
+                "repository": repository,
+            }
+    return {
+        "model_id": None,
+        "role": "unavailable",
+        "repository": repository,
+        "templates": [],
+        "files": [],
+        "found": False,
+        "queried": queried,
+    }
+
+
+def template_comparison(embedded: list[dict[str, Any]], official: dict[str, Any] | None) -> dict[str, Any]:
+    """Public wrapper used by tests and the API for template comparison."""
+    return compare_templates(embedded, official)
+
+
+def _metadata_summary(info: gguf.GGUFInfo) -> dict[str, Any]:
+    metadata = info.metadata
+    author = _gguf_author(metadata)
+    organization = metadata.get("general.organization")
+    return {
+        "version": info.version,
+        "tensor_count": info.tensor_count,
+        "metadata_count": info.metadata_count,
+        "alignment": info.alignment,
+        "architecture": metadata.get("general.architecture"),
+        "name": metadata.get("general.name"),
+        "author": author,
+        "organization": organization if isinstance(organization, str) else None,
+        "license": metadata.get("general.license") or metadata.get("general.license.name"),
+        "base_models": _base_models_from_gguf(metadata),
+        "quant_types": sorted({tensor.type_name for tensor in info.tensors}),
+        "complete": info.complete,
+        "duplicate_keys": {key: len(values) for key, values in sorted(info.duplicate_keys.items())},
+        "unknown_quant_types": list(info.unknown_quant_types),
+        "parse_notes": list(info.parse_notes),
+    }
+
+
+def _duplicate_metadata_finding(info: gguf.GGUFInfo) -> dict[str, Any] | None:
+    if not info.duplicate_keys:
+        return None
+    keys = sorted(info.duplicate_keys)
+    listed = ", ".join(f"{key} (x{len(info.duplicate_keys[key])})" for key in keys[:8])
+    return {
+        "category": "duplicate_metadata_keys",
+        "severity": "medium",
+        "description": "The GGUF metadata repeats keys; duplicate values can hide a second template "
+        "or override what a loader reads.",
+        "snippet": listed,
+        "line": 0,
+        "node": "Metadata",
+        "conditional": False,
+        "rule": "duplicate_metadata_key",
+        "matched": ", ".join(keys[:8]),
+        "template_key": "gguf:metadata",
+        "template_name": "metadata",
+        "source": "metadata",
+    }
+
+
+def _template_result(key: str, name: str, text: str) -> dict[str, Any]:
+    analysis = analyze_template(text, key=key, name=name)
+    truncated = len(text) > MAX_TEMPLATE_TEXT
+    return {
+        "key": key,
+        "name": name,
+        "text": text[:MAX_TEMPLATE_TEXT],
+        "text_truncated": truncated,
+        "sha256": analysis["sha256"],
+        "char_count": analysis["char_count"],
+        "line_count": analysis["line_count"],
+        "risk_score": analysis["risk_score"],
+        "verdict": analysis["verdict"],
+        "finding_count": analysis["finding_count"],
+        "findings": analysis["findings"],
+        "parse_errors": analysis["parse_errors"],
+        "ast": analysis["ast"],
+        "comparison": None,
+    }
+
+
+def _finalize_gguf_file(
+    *,
+    source_path: str,
+    file_name: str,
+    info: gguf.GGUFInfo,
+    layout: dict[str, Any],
+    remote: bool,
+    sha256: str | None,
+    official: dict[str, Any],
+) -> dict[str, Any]:
+    raw_templates = [{"key": item.key, "name": item.name, "text": item.text} for item in info.templates]
+    template_results: list[dict[str, Any]] = []
+    all_findings: list[dict[str, Any]] = []
+    for entry in info.templates:
+        result = _template_result(entry.key, entry.name, entry.text)
+        template_results.append(result)
+        for finding in result["findings"]:
+            enriched = dict(finding)
+            enriched["source"] = "template"
+            enriched["file"] = source_path
+            enriched["template_key"] = entry.key
+            enriched["template_name"] = entry.name
+            all_findings.append(enriched)
+
+    comparison = compare_templates(raw_templates, official)
+    for result, item in zip(template_results, comparison.get("comparisons", []), strict=False):
+        result["comparison"] = item
+
+    for issue in list(layout.get("issues") or []):
+        enriched = dict(issue)
+        enriched["source"] = enriched.get("source", "layout")
+        enriched["file"] = source_path
+        enriched.setdefault("template_key", "gguf:layout")
+        enriched.setdefault("template_name", "layout")
+        all_findings.append(enriched)
+    duplicate = _duplicate_metadata_finding(info)
+    if duplicate is not None:
+        duplicate["file"] = source_path
+        all_findings.append(duplicate)
+
+    all_findings = _dedupe_findings(all_findings)
+    incomplete_reasons = list(layout.get("incomplete_reasons") or [])
+    if not info.complete and not any(
+        item.get("category") in {"truncated_weights", "unknown_quantization"} for item in incomplete_reasons
+    ):
+        incomplete_reasons.append(
+            {
+                "category": "incomplete_gguf",
+                "message": "The GGUF layout is incomplete or its tensor end cannot be located.",
+            }
+        )
+    if any(f.get("severity") == "critical" for f in all_findings):
+        verdict = "MALICIOUS"
+    elif any(f.get("severity") in {"high", "medium"} for f in all_findings):
+        verdict = "SUSPICIOUS"
+    elif incomplete_reasons:
+        verdict = "INCOMPLETE"
+    else:
+        verdict = "CLEAN"
+    risk_score = risk_from_findings(all_findings) if all_findings else 0
+    notes = list(dict.fromkeys([*info.parse_notes, *(item["message"] for item in incomplete_reasons)]))
+    summary_metadata = _metadata_summary(info)
+    return {
+        "path": source_path,
+        "name": file_name,
+        "format": "gguf",
+        "size": info.file_size,
+        "sha256": sha256,
+        "remote": remote,
+        "verdict": verdict,
+        "risk_score": risk_score,
+        "finding_count": len(all_findings),
+        "findings": all_findings,
+        "templates": template_results,
+        "comparison": comparison,
+        "layout": layout,
+        "gguf": summary_metadata,
+        "incomplete_reasons": incomplete_reasons,
+        "notes": notes,
+        "error": None,
+    }
+
+
+def _finalize_modelfile_file(
+    *,
+    source_path: str,
+    file_name: str,
+    text: str,
+    size: int,
+    remote: bool,
+    sha256: str | None = None,
+) -> dict[str, Any]:
+    result = scan_modelfile(text)
+    findings: list[dict[str, Any]] = []
+    for finding in result.get("findings", []):
+        enriched = dict(finding)
+        enriched["source"] = "modelfile"
+        enriched["file"] = source_path
+        enriched.setdefault("template_key", "Modelfile")
+        enriched.setdefault("template_name", "Modelfile")
+        findings.append(enriched)
+    findings = _dedupe_findings(findings)
+    templates: list[dict[str, Any]] = []
+
+    def add_block(
+        key: Any,
+        name: Any,
+        text: Any,
+        scan: dict[str, Any],
+        line: Any,
+        sha256: Any = None,
+        text_truncated: bool = False,
+        include_clean: bool = False,
+    ) -> None:
+        findings = list(scan.get("findings") or [])
+        verdict = scan.get("verdict", "CLEAN")
+        if not include_clean and not findings and verdict == "CLEAN":
+            return
+        templates.append(
+            {
+                "key": key,
+                "name": name,
+                "text": text or "",
+                "text_truncated": bool(text_truncated),
+                "sha256": sha256 or scan.get("sha256"),
+                "char_count": scan.get("char_count"),
+                "line_count": scan.get("line_count"),
+                "risk_score": scan.get("risk_score", 0),
+                "verdict": verdict,
+                "finding_count": scan.get("finding_count", 0),
+                "findings": findings,
+                "parse_errors": [],
+                "ast": None,
+                "comparison": None,
+                "line": line,
+            }
+        )
+
+    for entry in result.get("templates", []):
+        scan = entry.get("scan") or {}
+        add_block(
+            entry.get("key"),
+            entry.get("name"),
+            entry.get("text", ""),
+            scan,
+            entry.get("line"),
+            entry.get("text_sha256"),
+            bool(entry.get("text_truncated")),
+            include_clean=True,
+        )
+    for entry in result.get("system_blocks", []):
+        scan = entry.get("scan") or {}
+        add_block(
+            "Modelfile:SYSTEM",
+            "system",
+            entry.get("text", ""),
+            scan,
+            entry.get("line"),
+            entry.get("text_sha256"),
+        )
+    for entry in result.get("messages", []):
+        scan = entry.get("scan") or {}
+        role = entry.get("role", "user")
+        add_block(
+            f"Modelfile:MESSAGE:{role}",
+            f"message:{role}",
+            entry.get("text", ""),
+            scan,
+            entry.get("line"),
+        )
+    verdict = result.get("verdict", "CLEAN")
+    notes = [f"Line {err['line']}: {err['message']}" for err in result.get("parse_errors", [])]
+    return {
+        "path": source_path,
+        "name": file_name,
+        "format": "modelfile",
+        "size": size,
+        "sha256": sha256 or result.get("sha256"),
+        "remote": remote,
+        "verdict": verdict,
+        "risk_score": result.get("risk_score", 0),
+        "finding_count": len(findings),
+        "findings": findings,
+        "templates": templates,
+        "comparison": None,
+        "layout": None,
+        "gguf": None,
+        "modelfile": {
+            "from": result.get("from"),
+            "adapter": result.get("adapter"),
+            "parameters": result.get("parameters", {}),
+            "instruction_count": result.get("instruction_count", 0),
+            "instruction_kinds": result.get("instruction_kinds", {}),
+            "system_blocks": result.get("system_blocks", []),
+            "messages": result.get("messages", []),
+            "parse_errors": result.get("parse_errors", []),
+        },
+        "incomplete_reasons": [],
+        "notes": notes,
+        "error": None,
+    }
+
+
+def _error_file_result(
+    source_path: str,
+    file_name: str,
+    message: str,
+    *,
+    remote: bool,
+    size: int = 0,
+) -> dict[str, Any]:
+    return {
+        "path": source_path,
+        "name": file_name,
+        "format": "unknown",
+        "size": size,
+        "sha256": None,
+        "remote": remote,
+        "verdict": "ERROR",
+        "risk_score": 0,
+        "finding_count": 0,
+        "findings": [],
+        "templates": [],
+        "comparison": None,
+        "layout": None,
+        "gguf": None,
+        "incomplete_reasons": [],
+        "notes": [message],
+        "error": message,
+    }
+
+
+def _aggregate_verdict(files: list[dict[str, Any]]) -> str:
+    if not files:
+        return "ERROR"
+    verdicts = [str(item.get("verdict")) for item in files]
+    if "MALICIOUS" in verdicts:
+        return "MALICIOUS"
+    if "SUSPICIOUS" in verdicts:
+        return "SUSPICIOUS"
+    if "ERROR" in verdicts:
+        return "ERROR"
+    if "INCOMPLETE" in verdicts:
+        return "INCOMPLETE"
+    return "CLEAN"
+
+
+def _build_record(
+    *,
+    metadata: dict[str, Any],
+    files: list[dict[str, Any]],
+    verdict: str,
+    kind: str,
+    target: str,
+) -> dict[str, Any]:
+    malicious_templates: list[dict[str, Any]] = []
+    for file_result in files:
+        for template in file_result.get("templates") or []:
+            if not template.get("findings"):
+                continue
+            if template.get("verdict") not in {"MALICIOUS", "SUSPICIOUS"}:
+                continue
+            categories = sorted({str(f.get("category", "")) for f in template.get("findings", [])})
+            text = str(template.get("text") or "")
+            malicious_templates.append(
+                {
+                    "file": file_result.get("name"),
+                    "template_key": template.get("key"),
+                    "template_name": template.get("name"),
+                    "verdict": template.get("verdict"),
+                    "risk_score": template.get("risk_score", 0),
+                    "sha256": template.get("sha256"),
+                    "categories": categories,
+                    "finding_count": len(template.get("findings", [])),
+                    "findings": template.get("findings", []),
+                    "text": text[:MAX_RECORD_TEMPLATE_TEXT],
+                    "text_truncated": len(text) > MAX_RECORD_TEMPLATE_TEXT
+                    or bool(template.get("text_truncated")),
+                }
+            )
+    gguf_author = None
+    for file_result in files:
+        gguf_meta = file_result.get("gguf") or {}
+        if gguf_meta.get("author"):
+            gguf_author = gguf_meta.get("author")
+            break
+    flagged_files = [
+        file_result.get("name")
+        for file_result in files
+        if file_result.get("verdict") in {"MALICIOUS", "SUSPICIOUS"}
+    ]
+    return {
+        "recorded_at": _now(),
+        "model_id": metadata.get("model_id"),
+        "target": target,
+        "kind": kind,
+        "verdict": verdict,
+        "flagged": verdict in {"MALICIOUS", "SUSPICIOUS"},
+        "malicious": verdict == "MALICIOUS",
+        "suspicious": verdict == "SUSPICIOUS",
+        "created_at": metadata.get("created_at"),
+        "surfaced_at": metadata.get("surfaced_at"),
+        "downloads": metadata.get("downloads"),
+        "hub_author": metadata.get("hub_author"),
+        "gguf_author": gguf_author,
+        "malicious_templates": malicious_templates,
+        "flagged_files": flagged_files,
+        "finding_count": sum(int(f.get("finding_count") or 0) for f in files),
+    }
+
+
+def _summarize(files: list[dict[str, Any]]) -> dict[str, Any]:
+    template_count = sum(len(file_result.get("templates") or []) for file_result in files)
+    malicious_templates = sum(
+        1
+        for file_result in files
+        for template in file_result.get("templates") or []
+        if template.get("verdict") == "MALICIOUS"
+    )
+    suspicious_templates = sum(
+        1
+        for file_result in files
+        for template in file_result.get("templates") or []
+        if template.get("verdict") == "SUSPICIOUS"
+    )
+    return {
+        "file_count": len(files),
+        "gguf_count": sum(1 for item in files if item.get("format") == "gguf"),
+        "modelfile_count": sum(1 for item in files if item.get("format") == "modelfile"),
+        "error_count": sum(1 for item in files if item.get("verdict") == "ERROR"),
+        "incomplete_count": sum(1 for item in files if item.get("verdict") == "INCOMPLETE"),
+        "template_count": template_count,
+        "malicious_templates": malicious_templates,
+        "suspicious_templates": suspicious_templates,
+        "finding_count": sum(int(item.get("finding_count") or 0) for item in files),
+        "trailing_data_files": sum(
+            1 for item in files if ((item.get("layout") or {}).get("trailing_data") or {}).get("present")
+        ),
+    }
+
+
+def _assemble_scan(
+    *,
+    kind: str,
+    target: str,
+    model_id: str | None,
+    metadata: dict[str, Any],
+    files: list[dict[str, Any]],
+    notes: list[str] | None = None,
+) -> dict[str, Any]:
+    verdict = _aggregate_verdict(files)
+    all_findings = _dedupe_findings(
+        [
+            dict(finding, file=file_result.get("name"))
+            for file_result in files
+            for finding in file_result.get("findings") or []
+        ]
+    )
+    risk_score = risk_from_findings(all_findings) if all_findings else 0
+    record = _build_record(
+        metadata={**metadata, "model_id": model_id},
+        files=files,
+        verdict=verdict,
+        kind=kind,
+        target=target,
+    )
+    comparisons = [
+        {"file": item.get("name"), **item["comparison"]} for item in files if item.get("comparison")
+    ]
+    return {
+        "kind": kind,
+        "target": target,
+        "model_id": model_id,
+        "scanned_at": _now(),
+        "verdict": verdict,
+        "risk_score": risk_score,
+        "metadata": metadata,
+        "summary": _summarize(files),
+        "files": files,
+        "comparison": comparisons[0] if comparisons else None,
+        "comparisons": comparisons,
+        "findings": all_findings,
+        "record": record,
+        "records": [record] if record["flagged"] else [],
+        "notes": list(notes or []),
+    }
+
+
+async def scan_local_file(
+    path: str | Path,
+    *,
+    base_model: str | None = None,
+    token: str | None = None,
+) -> dict[str, Any]:
+    """Scan one local GGUF file or Ollama Modelfile."""
+    raw_path = str(path or "").strip()
+    if not raw_path:
+        raise DeriskError("Enter a path to a GGUF file or Ollama Modelfile.")
+    file_path = Path(raw_path).expanduser()
+    if not file_path.exists():
+        raise FileNotFoundError(f"No file exists at '{raw_path}'.")
+    if not file_path.is_file():
+        raise DeriskError(f"'{raw_path}' is not a file.")
+    size = file_path.stat().st_size
+    with file_path.open("rb") as handle:
+        head = handle.read(65536)
+    is_gguf = head.startswith(gguf.GGUF_MAGIC) or file_path.suffix.lower() == ".gguf"
+    if is_gguf:
+        try:
+            info = gguf.parse_gguf_path(file_path)
+        except (gguf.GGUFError, gguf.GGUFTruncatedError, OSError, struct.error) as exc:
+            file_result = _error_file_result(
+                str(file_path), file_path.name, str(exc), remote=False, size=size
+            )
+            metadata = {
+                "model_id": None,
+                "hub_author": None,
+                "created_at": None,
+                "surfaced_at": None,
+                "downloads": None,
+                "likes": None,
+                "base_models": [],
+                "target_path": str(file_path),
+            }
+            return _assemble_scan(
+                kind="local",
+                target=str(file_path),
+                model_id=None,
+                metadata=metadata,
+                files=[file_result],
+                notes=[str(exc)],
+            )
+        layout = analyze_local_layout(file_path, info)
+        base_candidates = _base_models_from_gguf(info.metadata)
+        official = await resolve_official(
+            repository=None,
+            base_candidates=base_candidates,
+            override_base=base_model,
+            token=token,
+        )
+        file_result = _finalize_gguf_file(
+            source_path=str(file_path),
+            file_name=file_path.name,
+            info=info,
+            layout=layout,
+            remote=False,
+            sha256=None,
+            official=official,
+        )
+        metadata = {
+            "model_id": None,
+            "hub_author": None,
+            "created_at": None,
+            "surfaced_at": None,
+            "downloads": None,
+            "likes": None,
+            "base_models": base_candidates,
+            "target_path": str(file_path),
+        }
+        return _assemble_scan(
+            kind="local",
+            target=str(file_path),
+            model_id=None,
+            metadata=metadata,
+            files=[file_result],
+        )
+    if is_modelfile_name(file_path.name) or looks_like_modelfile(head):
+        with file_path.open("rb") as handle:
+            raw = handle.read(MAX_LOCAL_MODELFILE_BYTES + 1)
+        notes: list[str] = []
+        if len(raw) > MAX_LOCAL_MODELFILE_BYTES:
+            raw = raw[:MAX_LOCAL_MODELFILE_BYTES]
+            notes.append("The Modelfile was truncated at 2 MB for scanning.")
+        text = raw.decode("utf-8", errors="replace")
+        file_result = _finalize_modelfile_file(
+            source_path=str(file_path),
+            file_name=file_path.name,
+            text=text,
+            size=size,
+            remote=False,
+        )
+        metadata = {
+            "model_id": None,
+            "hub_author": None,
+            "created_at": None,
+            "surfaced_at": None,
+            "downloads": None,
+            "likes": None,
+            "base_models": [],
+            "target_path": str(file_path),
+        }
+        return _assemble_scan(
+            kind="local",
+            target=str(file_path),
+            model_id=None,
+            metadata=metadata,
+            files=[file_result],
+            notes=notes,
+        )
+    raise DeriskError("The file is neither a GGUF file nor an Ollama Modelfile.")
+
+
+async def _fetch_remote_header(
+    model_id: str,
+    path: str,
+    size_hint: int | None,
+    token: str | None,
+) -> tuple[gguf.GGUFInfo, bytes, int]:
+    first_len = min(size_hint, REMOTE_HEADER_CHUNK) if size_hint else REMOTE_HEADER_CHUNK
+    if first_len <= 0:
+        raise gguf.GGUFError("The GGUF file is empty.")
+    response = await hf_client.fetch_range(model_id, path, 0, first_len - 1, token)
+    if response is None or response.status == 416:
+        raise gguf.GGUFError("The GGUF file could not be read from Hugging Face.")
+    if not response.data:
+        raise gguf.GGUFError("The GGUF file is empty or unreadable.")
+    prefix = bytearray(response.data)
+    total = response.total if response.total is not None else size_hint
+    if total is None:
+        raise gguf.GGUFError("The size of the GGUF file could not be determined.")
+    total = int(total)
+    if total <= 0:
+        raise gguf.GGUFError("The GGUF file is empty.")
+    info: gguf.GGUFInfo | None = None
+    for _ in range(18):
+        try:
+            info = gguf.parse_gguf_bytes(bytes(prefix), file_size=total, allow_partial=True)
+            break
+        except gguf.GGUFTruncatedError as exc:
+            if len(prefix) >= total:
+                raise gguf.GGUFError("The GGUF header is truncated at the end of the file.") from exc
+            if exc.needed > REMOTE_HEADER_MAX:
+                raise gguf.GGUFError(
+                    f"The GGUF header needs {exc.needed:,} bytes, above the "
+                    f"{REMOTE_HEADER_MAX:,}-byte remote read limit."
+                ) from exc
+            target = min(total, max(exc.needed + 1024, len(prefix) * 2, len(prefix) + 4096))
+            target = min(target, REMOTE_HEADER_MAX)
+            if target <= len(prefix):
+                raise gguf.GGUFError("The GGUF header exceeds the bounded remote read limit.") from exc
+            chunk = await hf_client.fetch_range(model_id, path, len(prefix), target - 1, token)
+            if chunk is None or not chunk.data:
+                raise gguf.GGUFError("The GGUF header could not be read from Hugging Face.") from exc
+            prefix.extend(chunk.data)
+            if chunk.total is not None:
+                total = chunk.total
+    if info is None:
+        raise gguf.GGUFError("The GGUF header could not be parsed within the bounded read.")
+    needed_header = min(info.data_start, total)
+    if len(prefix) < needed_header:
+        target = min(needed_header, REMOTE_HEADER_MAX)
+        if target > len(prefix):
+            chunk = await hf_client.fetch_range(model_id, path, len(prefix), target - 1, token)
+            if chunk is None or not chunk.data:
+                raise gguf.GGUFError("The GGUF alignment padding could not be read.")
+            prefix.extend(chunk.data)
+    return info, bytes(prefix), total
+
+
+async def _fetch_remote_tail(
+    model_id: str,
+    path: str,
+    total: int,
+    prefix: bytes,
+    token: str | None,
+) -> tuple[bytes, int]:
+    tail_len = min(total, TAIL_SCAN_BYTES)
+    tail_start = total - tail_len
+    if total <= len(prefix):
+        return prefix[tail_start:total], tail_start
+    response = await hf_client.fetch_range(model_id, path, tail_start, total - 1, token)
+    if response is None or len(response.data) != tail_len:
+        raise gguf.GGUFError("The end of the GGUF file could not be read from Hugging Face.")
+    return response.data, tail_start
+
+
+async def _fetch_remote_sample(
+    model_id: str,
+    path: str,
+    total: int,
+    start: int,
+    length: int,
+    prefix: bytes,
+    tail: bytes,
+    tail_start: int,
+    token: str | None,
+) -> bytes:
+    if length <= 0 or start >= total:
+        return b""
+    end = min(total, start + length)
+    if end <= len(prefix):
+        return prefix[start:end]
+    if tail and start >= tail_start and end <= tail_start + len(tail):
+        return tail[start - tail_start : end - tail_start]
+    response = await hf_client.fetch_range(model_id, path, start, end - 1, token)
+    if response is None:
+        raise gguf.GGUFError("Trailing data sample could not be read from Hugging Face.")
+    return response.data[: end - start]
+
+
+def _tree_entry_size(entry: dict[str, Any]) -> int | None:
+    lfs = entry.get("lfs")
+    for value in (entry.get("size"), lfs.get("size") if isinstance(lfs, dict) else None):
+        if isinstance(value, int) and value >= 0:
+            return value
+        if isinstance(value, str) and value.isdigit():
+            return int(value)
+    return None
+
+
+def _tree_entry_sha(entry: dict[str, Any]) -> str | None:
+    lfs = entry.get("lfs")
+    candidates = [
+        lfs.get("sha256") if isinstance(lfs, dict) else None,
+        lfs.get("oid") if isinstance(lfs, dict) else None,
+        entry.get("sha256"),
+        entry.get("oid"),
+    ]
+    for value in candidates:
+        if isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{64}", value):
+            return value.lower()
+    return None
+
+
+async def _prepare_remote_gguf(
+    model_id: str,
+    entry: dict[str, Any],
+    token: str | None,
+) -> dict[str, Any]:
+    path = str(entry.get("path") or "")
+    name = path.rsplit("/", 1)[-1]
+    size_hint = _tree_entry_size(entry)
+    sha256 = _tree_entry_sha(entry)
+    try:
+        info, prefix, total = await _fetch_remote_header(model_id, path, size_hint, token)
+        tail, tail_start = await _fetch_remote_tail(model_id, path, total, prefix, token)
+        trailing_first = b""
+        if total > info.weights_end >= info.data_start:
+            trailing_first = await _fetch_remote_sample(
+                model_id,
+                path,
+                total,
+                info.weights_end,
+                REMOTE_TRAILING_SAMPLE,
+                prefix,
+                tail,
+                tail_start,
+                token,
+            )
+        return {
+            "ok": True,
+            "path": path,
+            "name": name,
+            "entry": entry,
+            "info": info,
+            "prefix": prefix,
+            "file_size": total,
+            "sha256": sha256,
+            "tail": tail,
+            "tail_start": tail_start,
+            "trailing_first": trailing_first,
+        }
+    except gguf.GGUFError as exc:
+        return {
+            "ok": False,
+            "path": path,
+            "name": name,
+            "entry": entry,
+            "size": size_hint or 0,
+            "sha256": sha256,
+            "error": str(exc),
+        }
+
+
+def _remote_model_metadata(info: dict[str, Any], model_id: str) -> dict[str, Any]:
+    author = info.get("author") or (model_id.split("/")[0] if "/" in model_id else None)
+    tags = info.get("tags")
+    created = info.get("createdAt") or info.get("created_at")
+    modified = info.get("lastModified") or info.get("last_modified")
+    return {
+        "model_id": model_id,
+        "hub_url": hf_client.public_model_url(model_id),
+        "hub_author": author,
+        "created_at": created,
+        "last_modified": modified,
+        "surfaced_at": created or modified,
+        "downloads": int(info.get("downloads") or 0),
+        "likes": int(info.get("likes") or 0),
+        "pipeline_tag": info.get("pipeline_tag"),
+        "library_name": info.get("library_name"),
+        "tags": [tag for tag in (tags if isinstance(tags, list) else []) if isinstance(tag, str)][
+            :MAX_TREE_TAGS
+        ],
+        "gated": info.get("gated"),
+        "private": bool(info.get("private")),
+        "sha": info.get("sha"),
+        "base_models": _base_models_from_hub_info(info, model_id),
+    }
+
+
+async def scan_huggingface_model(
+    model: str,
+    *,
+    base_model: str | None = None,
+    token: str | None = None,
+) -> dict[str, Any]:
+    """Scan every GGUF file (and Modelfile) in a Hugging Face repository using bounded reads."""
+    model_id = hf_client.normalize_model_id(model)
+    info = await hf_client.fetch_model_info(model_id, token)
+    tree = await hf_client.fetch_file_tree(model_id, token)
+    entries = [item for item in (tree or []) if isinstance(item, dict)]
+    gguf_entries = [
+        item
+        for item in entries
+        if str(item.get("path") or "").lower().endswith(".gguf") and item.get("type", "file") == "file"
+    ]
+    modelfile_entries = [
+        item
+        for item in entries
+        if is_modelfile_name(str(item.get("path") or "")) and item.get("type", "file") == "file"
+    ]
+    gguf_entries.sort(key=lambda item: str(item.get("path") or ""))
+    modelfile_entries.sort(key=lambda item: str(item.get("path") or ""))
+    skipped_gguf = max(0, len(gguf_entries) - MAX_REMOTE_GGUF_FILES)
+    skipped_modelfiles = max(0, len(modelfile_entries) - MAX_REMOTE_MODELFILES)
+    gguf_entries = gguf_entries[:MAX_REMOTE_GGUF_FILES]
+    modelfile_entries = modelfile_entries[:MAX_REMOTE_MODELFILES]
+    if not gguf_entries and not modelfile_entries:
+        raise DeriskError(f"No GGUF files or Modelfile were found in '{model_id}'.")
+
+    prepared: list[dict[str, Any]] = []
+    for entry in gguf_entries:
+        prepared.append(await _prepare_remote_gguf(model_id, entry, token))
+
+    base_candidates: list[str] = _base_models_from_hub_info(info, model_id)
+    for item in prepared:
+        if item.get("ok"):
+            for candidate in _base_models_from_gguf(item["info"].metadata):
+                if candidate not in base_candidates and candidate != model_id:
+                    base_candidates.append(candidate)
+    official = await resolve_official(
+        repository=model_id,
+        base_candidates=base_candidates,
+        override_base=base_model,
+        token=token,
+    )
+
+    files: list[dict[str, Any]] = []
+    for item in prepared:
+        if not item.get("ok"):
+            files.append(
+                _error_file_result(
+                    item["path"],
+                    item["name"],
+                    str(item.get("error", "Unreadable GGUF file")),
+                    remote=True,
+                    size=int(item.get("size") or 0),
+                )
+            )
+            continue
+        info_gguf: gguf.GGUFInfo = item["info"]
+        layout = analyze_remote_layout(
+            info_gguf,
+            prefix=item["prefix"],
+            tail=item["tail"],
+            trailing_first=item["trailing_first"],
+            tail_start=item["tail_start"],
+        )
+        files.append(
+            _finalize_gguf_file(
+                source_path=item["path"],
+                file_name=item["name"],
+                info=info_gguf,
+                layout=layout,
+                remote=True,
+                sha256=item.get("sha256"),
+                official=official,
+            )
+        )
+
+    for entry in modelfile_entries:
+        path = str(entry.get("path") or "")
+        name = path.rsplit("/", 1)[-1]
+        text = await hf_client.fetch_modelfile_text(model_id, path, token)
+        if text is None:
+            files.append(
+                _error_file_result(
+                    path, name, "The Modelfile could not be read from Hugging Face.", remote=True
+                )
+            )
+            continue
+        files.append(
+            _finalize_modelfile_file(
+                source_path=path,
+                file_name=name,
+                text=text,
+                size=_tree_entry_size(entry) or len(text.encode("utf-8")),
+                remote=True,
+                sha256=_tree_entry_sha(entry),
+            )
+        )
+
+    metadata = _remote_model_metadata(info, model_id)
+    notes: list[str] = []
+    if skipped_gguf:
+        notes.append(f"{skipped_gguf} further GGUF file(s) were not scanned (limit {MAX_REMOTE_GGUF_FILES}).")
+    if skipped_modelfiles:
+        notes.append(
+            f"{skipped_modelfiles} further Modelfile(s) were not scanned (limit {MAX_REMOTE_MODELFILES})."
+        )
+    if any(file_result.get("remote") for file_result in files):
+        notes.append(
+            "Remote scans read only the GGUF header/metadata and bounded end-of-file samples; weight "
+            "payloads are not downloaded, so an otherwise clean result is INCOMPLETE."
+        )
+    return _assemble_scan(
+        kind="hf",
+        target=model_id,
+        model_id=model_id,
+        metadata=metadata,
+        files=files,
+        notes=notes,
+    )
+
+
+def _batch_error_scan(model_input: str, message: str) -> dict[str, Any]:
+    now = _now()
+    metadata = {
+        "model_id": None,
+        "hub_author": None,
+        "created_at": None,
+        "surfaced_at": None,
+        "downloads": None,
+        "likes": None,
+        "base_models": [],
+    }
+    record = {
+        "recorded_at": now,
+        "model_id": None,
+        "target": model_input,
+        "kind": "hf",
+        "verdict": "ERROR",
+        "flagged": False,
+        "malicious": False,
+        "suspicious": False,
+        "created_at": None,
+        "surfaced_at": None,
+        "downloads": None,
+        "hub_author": None,
+        "gguf_author": None,
+        "malicious_templates": [],
+        "flagged_files": [],
+        "finding_count": 0,
+    }
+    return {
+        "kind": "hf",
+        "target": model_input,
+        "model_id": None,
+        "scanned_at": now,
+        "verdict": "ERROR",
+        "risk_score": 0,
+        "metadata": metadata,
+        "summary": _summarize([]),
+        "files": [],
+        "comparison": None,
+        "comparisons": [],
+        "findings": [],
+        "record": record,
+        "records": [],
+        "notes": [],
+        "error": message,
+    }
+
+
+def parse_model_list(raw: str | list[str]) -> list[str]:
+    """Split comma/newline/semicolon separated model ids and de-duplicate while preserving order."""
+    items: list[str] = []
+    source = [raw] if isinstance(raw, str) else list(raw)
+    for chunk in source:
+        for part in re.split(r"[\s,;]+", str(chunk or "").strip()):
+            value = part.strip()
+            if value and value not in items:
+                items.append(value)
+    return items
+
+
+async def scan_huggingface_batch(
+    models: str | list[str],
+    *,
+    base_model: str | None = None,
+    token: str | None = None,
+) -> dict[str, Any]:
+    """Scan several Hugging Face models in one request, never failing the whole batch on one model."""
+    raw_models = parse_model_list(models)
+    if not raw_models:
+        raise DeriskError("Provide at least one Hugging Face model id.")
+    if len(raw_models) > MAX_BATCH_MODELS:
+        raise DeriskError(f"Scan at most {MAX_BATCH_MODELS} models per batch.")
+    scans: list[dict[str, Any]] = []
+    records: list[dict[str, Any]] = []
+    verdict_counts: dict[str, int] = {}
+    for raw in raw_models:
+        try:
+            scan = await scan_huggingface_model(raw, base_model=base_model, token=token)
+        except hf_client.HubError as exc:
+            scan = _batch_error_scan(raw, str(exc))
+        except (DeriskError, ValueError) as exc:
+            scan = _batch_error_scan(raw, str(exc))
+        scans.append(scan)
+        verdict = str(scan.get("verdict", "ERROR"))
+        verdict_counts[verdict] = verdict_counts.get(verdict, 0) + 1
+        records.extend(scan.get("records") or [])
+    return {
+        "scanned_at": _now(),
+        "requested": len(raw_models),
+        "count": len(scans),
+        "summary": {
+            "verdicts": verdict_counts,
+            "malicious": verdict_counts.get("MALICIOUS", 0),
+            "suspicious": verdict_counts.get("SUSPICIOUS", 0),
+            "incomplete": verdict_counts.get("INCOMPLETE", 0),
+            "clean": verdict_counts.get("CLEAN", 0),
+            "error": verdict_counts.get("ERROR", 0),
+            "flagged_records": len(records),
+        },
+        "scans": scans,
+        "records": records,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Clean-copy generation
+# ---------------------------------------------------------------------------
+
+
+def _template_entries_from_official(official: dict[str, Any] | None) -> list[tuple[str, str]]:
+    templates = list((official or {}).get("templates") or [])
+    if not templates:
+        return []
+    default = next((item for item in templates if item.get("name") == "default"), templates[0])
+    entries: list[tuple[str, str]] = [("tokenizer.chat_template", str(default.get("text") or ""))]
+    for item in templates:
+        if item is default:
+            continue
+        name = _SAFE_NAME_RE.sub("_", str(item.get("name") or "")).strip("._-")
+        if not name or name == "default":
+            continue
+        entries.append((f"tokenizer.chat_template.{name}", str(item.get("text") or "")))
+    return [(key, value) for key, value in entries if value]
+
+
+def clean_copy_options(
+    info: gguf.GGUFInfo,
+    *,
+    action: str = "keep",
+    template_text: str | None = None,
+    official: dict[str, Any] | None = None,
+) -> tuple[set[str], list[tuple[str, str]], dict[str, Any]]:
+    """Return ``(remove_keys, added_entries, option_summary)`` for a clean-copy rebuild."""
+    normalized = (action or "keep").strip().lower()
+    if normalized not in _TEMPLATE_ACTIONS:
+        raise DeriskError("template_action must be 'keep', 'strip' or 'replace'.")
+    existing_templates = _template_keys(info)
+    remove_keys: set[str] = set()
+    add_entries: list[tuple[str, str]] = []
+    trusted_source = None
+    if normalized == "strip":
+        remove_keys = set(existing_templates)
+        remove_keys.add("tokenizer.chat_templates")
+    elif normalized == "replace":
+        remove_keys = set(existing_templates)
+        remove_keys.add("tokenizer.chat_templates")
+        if template_text:
+            add_entries = [("tokenizer.chat_template", template_text)]
+            trusted_source = "provided template"
+        elif official and official.get("templates"):
+            add_entries = _template_entries_from_official(official)
+            trusted_source = f"official template from {official.get('model_id') or 'base model'}"
+        else:
+            raise DeriskError(
+                "Replacing the template needs a trusted template: provide 'template' or a base model "
+                "with an official chat template."
+            )
+    return (
+        remove_keys,
+        add_entries,
+        {
+            "template_action": normalized,
+            "removed_template_keys": sorted(remove_keys),
+            "added_template_keys": [key for key, _ in add_entries],
+            "trusted_template_source": trusted_source,
+        },
+    )
+
+
+@dataclass
+class CleanCopyDownload:
+    filename: str
+    size: int
+    headers: dict[str, str]
+    chunks: Any
+    summary: dict[str, Any]
+
+
+def _clean_filename(original: str) -> str:
+    base = original.rsplit("/", 1)[-1]
+    stem = base[:-5] if base.lower().endswith(".gguf") else base
+    safe = _SAFE_NAME_RE.sub("-", stem).strip("._-") or "model"
+    return f"{safe[:110]}-clean.gguf"
+
+
+async def prepare_local_clean_copy(
+    path: str | Path,
+    *,
+    action: str = "keep",
+    template_text: str | None = None,
+    base_model: str | None = None,
+    token: str | None = None,
+) -> CleanCopyDownload:
+    raw_path = str(path or "").strip()
+    if not raw_path:
+        raise DeriskError("Enter a path to a GGUF file.")
+    file_path = Path(raw_path).expanduser()
+    if not file_path.exists():
+        raise FileNotFoundError(f"No file exists at '{raw_path}'.")
+    if not file_path.is_file():
+        raise DeriskError(f"'{raw_path}' is not a file.")
+    try:
+        info = gguf.parse_gguf_path(file_path)
+    except gguf.GGUFError as exc:
+        raise DeriskError(str(exc)) from exc
+    official: dict[str, Any] | None = None
+    if (action or "keep").lower() == "replace" and not template_text:
+        candidates = _base_models_from_gguf(info.metadata)
+        official = await resolve_official(
+            repository=None,
+            base_candidates=candidates,
+            override_base=base_model,
+            token=token,
+        )
+    remove_keys, add_entries, option_summary = clean_copy_options(
+        info,
+        action=action,
+        template_text=template_text,
+        official=official,
+    )
+    try:
+        plan = gguf.clean_copy_plan(info, remove_keys, add_entries)
+    except gguf.GGUFError as exc:
+        raise DeriskError(str(exc)) from exc
+    summary = {**plan.summary(info), **option_summary, "source": "local"}
+    headers = {
+        "X-Derisk-Template-Action": option_summary["template_action"],
+        "X-Derisk-Output-Size": str(plan.output_size),
+        "X-Derisk-Dropped-Trailing-Bytes": str(plan.dropped_trailing_bytes),
+    }
+    return CleanCopyDownload(
+        filename=_clean_filename(file_path.name),
+        size=plan.output_size,
+        headers=headers,
+        chunks=gguf.iter_clean_copy(file_path, info, remove_keys, add_entries),
+        summary=summary,
+    )
+
+
+async def prepare_remote_clean_copy(
+    model: str,
+    file_path: str,
+    *,
+    action: str = "keep",
+    template_text: str | None = None,
+    base_model: str | None = None,
+    token: str | None = None,
+) -> CleanCopyDownload:
+    model_id = hf_client.normalize_model_id(model)
+    path = (file_path or "").strip().lstrip("/")
+    if not path or not path.lower().endswith(".gguf"):
+        raise DeriskError("Choose a .gguf file path from the Hugging Face repository.")
+    info = await hf_client.fetch_model_info(model_id, token)
+    try:
+        header_info, prefix, total = await _fetch_remote_header(model_id, path, None, token)
+    except gguf.GGUFError as exc:
+        raise DeriskError(str(exc)) from exc
+    official: dict[str, Any] | None = None
+    if (action or "keep").lower() == "replace" and not template_text:
+        candidates = _base_models_from_hub_info(info, model_id)
+        for candidate in _base_models_from_gguf(header_info.metadata):
+            if candidate not in candidates and candidate != model_id:
+                candidates.append(candidate)
+        official = await resolve_official(
+            repository=model_id,
+            base_candidates=candidates,
+            override_base=base_model,
+            token=token,
+        )
+    remove_keys, add_entries, option_summary = clean_copy_options(
+        header_info,
+        action=action,
+        template_text=template_text,
+        official=official,
+    )
+    try:
+        plan = gguf.clean_copy_plan(header_info, remove_keys, add_entries)
+    except gguf.GGUFError as exc:
+        raise DeriskError(str(exc)) from exc
+    if len(prefix) < header_info.data_start and header_info.data_start <= total:
+        needed = min(header_info.data_start, REMOTE_HEADER_MAX)
+        if needed > len(prefix):
+            extra = await hf_client.fetch_range(model_id, path, len(prefix), needed - 1, token)
+            if extra is None or len(extra.data) < needed - len(prefix):
+                raise DeriskError("The GGUF header padding could not be read for the clean copy.")
+            prefix = prefix + extra.data[: needed - len(prefix)]
+    if len(prefix) < header_info.data_start:
+        raise DeriskError("The GGUF header is too large to rebuild within the remote read limit.")
+
+    def read_at(offset: int, length: int) -> bytes:
+        end = offset + length
+        if offset < 0 or end > len(prefix):
+            raise DeriskError("The GGUF header changed while rebuilding the clean copy.")
+        return prefix[offset:end]
+
+    prefix_bytes = gguf.build_clean_copy_prefix(read_at, header_info, plan)
+    tensors = sorted(
+        (tensor for tensor in header_info.tensors if tensor.byte_size is not None),
+        key=lambda tensor: (tensor.rel_offset, tensor.name),
+    )
+
+    async def chunks() -> AsyncIterator[bytes]:
+        yield prefix_bytes
+        cursor = 0
+        for tensor in tensors:
+            if tensor.rel_offset > cursor:
+                yield b"\x00" * (tensor.rel_offset - cursor)
+            position = header_info.data_start + tensor.rel_offset
+            remaining = tensor.byte_size or 0
+            while remaining > 0:
+                take = min(remaining, REMOTE_COPY_CHUNK)
+                response = await hf_client.fetch_range(model_id, path, position, position + take - 1, token)
+                if response is None or len(response.data) != take:
+                    raise DeriskError("The tensor data changed while rebuilding the clean copy.")
+                yield response.data
+                position += take
+                remaining -= take
+            cursor = tensor.rel_offset + (tensor.byte_size or 0)
+
+    summary = {
+        **plan.summary(header_info),
+        **option_summary,
+        "source": "hf",
+        "model_id": model_id,
+        "file": path,
+    }
+    headers = {
+        "X-Derisk-Template-Action": option_summary["template_action"],
+        "X-Derisk-Output-Size": str(plan.output_size),
+        "X-Derisk-Dropped-Trailing-Bytes": str(plan.dropped_trailing_bytes),
+    }
+    return CleanCopyDownload(
+        filename=_clean_filename(path),
+        size=plan.output_size,
+        headers=headers,
+        chunks=chunks(),
+        summary=summary,
+    )
+
+
+def diff_two_templates(embedded: str, official: str) -> dict[str, Any]:
+    """Small public helper for tests and callers that only need a line diff."""
+    return diff_templates(embedded, official)
+
+
+def compare_embedded_with_official(
+    embedded: list[dict[str, Any]], official: dict[str, Any] | None
+) -> dict[str, Any]:
+    return compare_templates(embedded, official)
+
+
+__all__ = [
+    "CleanCopyDownload",
+    "DeriskError",
+    "MAX_BATCH_MODELS",
+    "analyze_local_layout",
+    "analyze_remote_layout",
+    "clean_copy_options",
+    "compare_embedded_with_official",
+    "diff_two_templates",
+    "parse_model_list",
+    "prepare_local_clean_copy",
+    "prepare_remote_clean_copy",
+    "resolve_official",
+    "safe_preview",
+    "scan_huggingface_batch",
+    "scan_huggingface_model",
+    "scan_local_file",
+    "template_comparison",
+    "template_sha256",
+]

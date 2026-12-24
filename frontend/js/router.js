@@ -3,7 +3,7 @@
  * view can be bookmarked or shared (for example #/aibom?model=Qwen/Qwen2.5-7B-Instruct).
  */
 
-export const ROUTE_NAMES = Object.freeze(["overview", "aibom", "selection"]);
+export const ROUTE_NAMES = Object.freeze(["overview", "aibom", "selection", "derisk"]);
 
 /** Parse a location hash into { name, params }. Unknown paths fall back to the overview. */
 export function parseHash(hash = window.location.hash) {

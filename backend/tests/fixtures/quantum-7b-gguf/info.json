@@ -1,0 +1,23 @@
+{
+  "id": "acme-labs/quantum-7b-gguf",
+  "author": "acme-labs",
+  "sha": "2222222222222222222222222222222222222222",
+  "createdAt": "2026-01-15T09:30:00.000Z",
+  "lastModified": "2026-02-20T18:00:00.000Z",
+  "private": false,
+  "gated": false,
+  "downloads": 28400,
+  "likes": 76,
+  "library_name": "gguf",
+  "pipeline_tag": "text-generation",
+  "tags": [
+    "gguf",
+    "text-generation",
+    "conversational",
+    "base_model:acme-labs/quantum-7b-base"
+  ],
+  "cardData": {
+    "license": "apache-2.0",
+    "base_model": "acme-labs/quantum-7b-base"
+  }
+}
