@@ -4,6 +4,24 @@ All notable changes to this project are documented in this file. The format foll
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-24
+
+### Added
+
+- **DE-risk scan** for local GGUF files, Ollama Modelfiles and Hugging Face GGUF repositories at `GET /api/derisk/scan/local`, `GET /api/derisk/scan/hf` and `GET /api/derisk/scan/batch`.
+- **GGUF container parser** (`backend/gguf.py`) for GGUF v2/v3: header, metadata entries, duplicate keys, tensor directory, quantization-aware tensor sizes, alignment padding, tensor gaps and the exact position where weights end.
+- **Jinja-like chat template scanner** (`backend/template_scan.py`) with an AST, constant folding, split-command joining, hidden Unicode and encoded-blob detection, forced tool call detection, conditional logic bombs, date-triggered text, and rule families including `self_extracting_file_io`, `powershell_dropper_execution`, `agentic_tool_hijack`, `covert_script_poisoning`, `forced_tool_call`, `download_and_execute` and `conditional_logic_bomb`.
+- **Ollama Modelfile scanner** (`backend/modelfile.py`) for `TEMPLATE`, `SYSTEM` and `MESSAGE` blocks, with line/location reporting.
+- **Padding and trailing-data analysis** for local and remote GGUF files, including non-zero bytes, SHA-256, safe previews and executable/archive/script signatures.
+- **Official-template comparison** against the original/base model's `tokenizer_config.json`, `chat_template.json` and `chat_template.jinja`, with structured line diffs that make hidden Unicode and line-ending changes visible.
+- **Bounded remote scanning** through HTTP Range requests for GGUF metadata, alignment padding, end-of-file samples and trailing data. Remote scans never download weights and report `INCOMPLETE` rather than `CLEAN` when no finding is present.
+- **Findings record** with malicious model ids, malicious templates, model created/surfaced dates, downloads, Hub author and GGUF author.
+- **Clean-copy rebuild** at `GET /api/derisk/clean-copy` for local and remote GGUF files: keeps, strips or replaces templates; removes duplicate metadata keys; zeroes alignment and inter-tensor padding; drops trailing data; preserves tensor bytes and relative offsets.
+- **DE-risk PDF report** at `GET /api/derisk/report.pdf` for single scans and batch scans, in the existing reportlab style, with the full scan JSON attached as `derisk.json`.
+- **DE-risk frontend view** (`#/derisk`) with Hugging Face, local-file and batch forms, visible template diffs, findings tables and clean-copy downloads.
+- **Synthetic DE-risk fixtures** (`quantum-7b-gguf`, `quantum-7b-base`, `instruct-modelfile`) and tests for GGUF parsing, layout/padding, template AST rules, Modelfile scanning, diffs, clean copies, remote scans, PDFs and the REST API.
+- **GGUF Radar attribution**: concepts and rule families are borrowed from [GGUF Radar](https://github.com/Root0ne/gguf-radar) (MIT; rules and assets CC BY 4.0). Parsing, diffing and sanitization are implemented in this repository, with no extra runtime dependency.
+
 ## [0.2.0] - 2026-10-09
 
 ### Added

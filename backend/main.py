@@ -14,13 +14,22 @@ from typing import Annotated, Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import __version__
 from .aibom import build_aibom
 from .capacity import BYTES_PER_ELEMENT, DTYPE_LABELS, build_requirements_report
+from .derisk import (
+    DeriskError,
+    prepare_local_clean_copy,
+    prepare_remote_clean_copy,
+    scan_huggingface_batch,
+    scan_huggingface_model,
+    scan_local_file,
+)
+from .derisk_report import derisk_report_filename, render_derisk_report_pdf
 from .hf_client import HubError, ModelBundle, fetch_bundle, normalize_model_id, search_models
 from .report import render_report_pdf, report_filename
 from .settings import get_settings
@@ -41,6 +50,8 @@ SECURITY_HEADERS = {
     "Referrer-Policy": "strict-origin-when-cross-origin",
     "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=()",
 }
+
+DeriskAction = Literal["keep", "strip", "replace"]
 
 Dtype = Literal[
     "fp32",
@@ -67,6 +78,11 @@ ModelQuery = Annotated[
 TAGS_METADATA = [
     {"name": "AIBOM", "description": "CycloneDX 1.6 ML-BOM (JSON) and PDF report for a Hugging Face model."},
     {"name": "Capacity", "description": "Memory, hardware-fit and complexity estimates for serving a model."},
+    {
+        "name": "DE-risk",
+        "description": "Scan local GGUF files, Ollama Modelfiles and Hugging Face GGUF repositories for "
+        "malicious chat templates, hidden padding/trailing data and template changes.",
+    },
     {"name": "Discovery", "description": "Search Hugging Face models."},
     {"name": "Service", "description": "Health and reference data."},
 ]
@@ -269,6 +285,225 @@ async def requirements(
         ][:5]
 
     return {"model_id": model_id, **report, "alternatives": alternatives}
+
+
+# ---------------------------------------------------------------------------
+# DE-risk
+# ---------------------------------------------------------------------------
+
+
+def _derisk_http_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, FileNotFoundError):
+        return HTTPException(status_code=404, detail=str(exc))
+    if isinstance(exc, HubError):
+        log.info("Hub lookup failed during DE-risk scan (%s)", exc.__class__.__name__)
+        return HTTPException(status_code=exc.status_code, detail=str(exc))
+    if isinstance(exc, (DeriskError, ValueError)):
+        return HTTPException(status_code=400, detail=str(exc))
+    return HTTPException(status_code=500, detail="The DE-risk scan could not be completed.")
+
+
+async def _derisk_scan_model(model: str, base_model: str | None) -> dict[str, Any]:
+    try:
+        return await scan_huggingface_model(
+            model,
+            base_model=base_model,
+            token=get_settings().hf_token,
+        )
+    except Exception as exc:  # mapped to a clear HTTP status below
+        raise _derisk_http_error(exc) from exc
+
+
+@app.get(
+    "/api/derisk/scan/local",
+    tags=["DE-risk"],
+    summary="Scan a local GGUF file or Ollama Modelfile",
+)
+async def derisk_scan_local(
+    path: Annotated[
+        str,
+        Query(min_length=1, max_length=4096, description="Path to a local GGUF file or Ollama Modelfile."),
+    ],
+    base_model: Annotated[
+        str | None,
+        Query(
+            max_length=200,
+            description="Optional original/base model id for template comparison and replacement.",
+        ),
+    ] = None,
+) -> dict[str, Any]:
+    try:
+        return await scan_local_file(path, base_model=base_model, token=get_settings().hf_token)
+    except Exception as exc:
+        raise _derisk_http_error(exc) from exc
+
+
+@app.get(
+    "/api/derisk/scan/hf",
+    tags=["DE-risk"],
+    summary="Scan a Hugging Face GGUF repository without downloading weights",
+)
+async def derisk_scan_hf(
+    model: ModelQuery,
+    base_model: Annotated[
+        str | None,
+        Query(max_length=200, description="Optional base model id override for the official template."),
+    ] = None,
+) -> dict[str, Any]:
+    return await _derisk_scan_model(model, base_model)
+
+
+@app.get(
+    "/api/derisk/scan/batch",
+    tags=["DE-risk"],
+    summary="Scan several Hugging Face GGUF repositories",
+)
+async def derisk_scan_batch(
+    models: Annotated[
+        str,
+        Query(
+            min_length=1,
+            max_length=5000,
+            description="Comma or newline separated Hugging Face model ids (up to 25).",
+        ),
+    ],
+    base_model: Annotated[
+        str | None,
+        Query(max_length=200, description="Optional base model id override for official templates."),
+    ] = None,
+) -> dict[str, Any]:
+    try:
+        return await scan_huggingface_batch(
+            models,
+            base_model=base_model,
+            token=get_settings().hf_token,
+        )
+    except Exception as exc:
+        raise _derisk_http_error(exc) from exc
+
+
+@app.get(
+    "/api/derisk/clean-copy",
+    tags=["DE-risk"],
+    summary="Download a clean GGUF copy with templates removed/replaced and padding/tail cleaned",
+    response_class=Response,
+    responses={200: {"content": {"application/octet-stream": {}}, "description": "Rebuilt GGUF file."}},
+)
+async def derisk_clean_copy(
+    path: Annotated[str | None, Query(max_length=4096, description="Local GGUF path.")] = None,
+    model: Annotated[str | None, Query(max_length=200, description="Hugging Face model id.")] = None,
+    file: Annotated[
+        str | None,
+        Query(max_length=500, description="GGUF path inside the Hugging Face repository."),
+    ] = None,
+    template_action: Annotated[
+        DeriskAction,
+        Query(description="keep, strip all template keys, or replace with the trusted official template."),
+    ] = "keep",
+    template: Annotated[
+        str | None,
+        Query(
+            max_length=500_000,
+            description="Trusted replacement template text when template_action=replace.",
+        ),
+    ] = None,
+    base_model: Annotated[
+        str | None,
+        Query(max_length=200, description="Base model id used for the replacement template or comparison."),
+    ] = None,
+) -> Response:
+    if bool(path) == bool(model):
+        raise HTTPException(
+            status_code=400,
+            detail="Provide either 'path' for a local GGUF file or 'model' with 'file' for Hugging Face.",
+        )
+    if model and not file:
+        raise HTTPException(status_code=400, detail="Provide 'file', the GGUF path inside the repository.")
+    try:
+        if path:
+            download = await prepare_local_clean_copy(
+                path,
+                action=template_action,
+                template_text=template,
+                base_model=base_model,
+                token=get_settings().hf_token,
+            )
+        else:
+            assert model is not None
+            assert file is not None
+            download = await prepare_remote_clean_copy(
+                model,
+                file,
+                action=template_action,
+                template_text=template,
+                base_model=base_model,
+                token=get_settings().hf_token,
+            )
+    except Exception as exc:
+        raise _derisk_http_error(exc) from exc
+    headers = {
+        "Content-Disposition": f'attachment; filename="{download.filename}"',
+        "Cache-Control": "no-store",
+        "Content-Length": str(download.size),
+        **download.headers,
+    }
+    return StreamingResponse(
+        download.chunks,
+        media_type="application/octet-stream",
+        headers=headers,
+    )
+
+
+@app.get(
+    "/api/derisk/report.pdf",
+    tags=["DE-risk"],
+    summary="Download a DE-risk scan or batch scan as a PDF report",
+    response_class=Response,
+    responses={
+        200: {
+            "content": {"application/pdf": {}},
+            "description": "PDF report. The complete scan JSON is attached as derisk.json.",
+        }
+    },
+)
+async def derisk_report(
+    model: Annotated[str | None, Query(max_length=200, description="Hugging Face model id.")] = None,
+    path: Annotated[str | None, Query(max_length=4096, description="Local GGUF or Modelfile path.")] = None,
+    models: Annotated[
+        str | None,
+        Query(max_length=5000, description="Comma or newline separated model ids for a batch report."),
+    ] = None,
+    base_model: Annotated[str | None, Query(max_length=200)] = None,
+) -> Response:
+    selected = sum(1 for item in (model, path, models) if item)
+    if selected != 1:
+        raise HTTPException(
+            status_code=400,
+            detail="Provide exactly one of 'model', 'path' or 'models'.",
+        )
+    token = get_settings().hf_token
+    try:
+        if path:
+            data = await scan_local_file(path, base_model=base_model, token=token)
+            target = Path(str(data.get("target") or "local-scan")).stem or "local-scan"
+        elif models:
+            data = await scan_huggingface_batch(models, base_model=base_model, token=token)
+            target = f"{data.get('count', 0)}-models"
+        else:
+            assert model is not None
+            data = await scan_huggingface_model(model, base_model=base_model, token=token)
+            target = str(data.get("model_id") or "huggingface-scan")
+    except Exception as exc:
+        raise _derisk_http_error(exc) from exc
+    pdf = render_derisk_report_pdf(data)
+    return Response(
+        content=pdf,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="{derisk_report_filename(target)}"',
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 if FRONTEND_DIR.is_dir():

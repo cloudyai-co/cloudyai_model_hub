@@ -2031,6 +2031,243 @@ body {
   max-width: none;
 }
 
+/* ---------- DE-risk ---------- */
+
+.textarea {
+  min-height: 6rem;
+  padding-top: 0.75rem;
+  line-height: 1.45;
+  resize: vertical;
+}
+
+.derisk-result {
+  min-width: 0;
+}
+
+.derisk-download {
+  display: grid;
+  gap: 0.4rem;
+  margin-top: 0.35rem;
+}
+
+.derisk-download-status {
+  min-height: 1.2em;
+  overflow-wrap: anywhere;
+}
+
+.derisk-file {
+  display: grid;
+  gap: 0.9rem;
+  padding-top: 1.25rem;
+  border-top: 1px solid var(--rule);
+  min-width: 0;
+}
+
+.derisk-file + .derisk-file {
+  margin-top: 1.25rem;
+}
+
+.derisk-file-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+}
+
+.derisk-file-title {
+  font-family: var(--font-serif);
+  font-size: 1.45rem;
+  line-height: 1.15;
+  overflow-wrap: anywhere;
+}
+
+.derisk-template-title {
+  font: 500 0.98rem/1.35 var(--font-sans);
+  overflow-wrap: anywhere;
+}
+
+.derisk-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.derisk-meta {
+  max-width: none;
+  margin: 0;
+  font: 400 0.76rem/1.55 var(--font-mono);
+  color: var(--ink-3);
+  overflow-wrap: anywhere;
+}
+
+.derisk-template,
+.derisk-record-template {
+  display: grid;
+  gap: 0.7rem;
+  min-width: 0;
+  padding: 1rem 1.1rem;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  background: var(--paper-raised);
+}
+
+.derisk-templates,
+.derisk-record-templates,
+.derisk-batch-records {
+  display: grid;
+  gap: 1rem;
+  margin-top: 0.5rem;
+}
+
+.derisk-layout {
+  display: grid;
+  gap: 0.9rem;
+  min-width: 0;
+}
+
+.derisk-code {
+  max-height: 24rem;
+  margin: 0;
+  padding: 0.75rem 0.9rem;
+  border: 1px solid var(--rule-soft);
+  border-radius: var(--radius);
+  background: var(--paper-sunk);
+  color: var(--ink);
+  font: 400 0.78rem/1.55 var(--font-mono);
+  white-space: pre-wrap;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.derisk-code code,
+.derisk-snippet {
+  font-family: var(--font-mono);
+}
+
+.derisk-snippet {
+  display: block;
+  max-width: 34rem;
+  font-size: 0.76rem;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.derisk-note-list {
+  display: grid;
+  gap: 0.45rem;
+  margin: 0;
+}
+
+.derisk-note-list li {
+  padding-left: 0.75rem;
+  border-left: 2px solid var(--rule);
+  font-size: 0.88rem;
+  line-height: 1.5;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+
+.derisk-comparison {
+  display: grid;
+  gap: 0.55rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--rule-soft);
+}
+
+.derisk-diff-box {
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  background: var(--paper-raised);
+  overflow: auto;
+  max-height: 30rem;
+}
+
+.derisk-diff-meta {
+  max-width: none;
+  margin: 0;
+  padding: 0.5rem 0.75rem;
+  border-bottom: 1px solid var(--rule-soft);
+  font: 400 0.74rem/1.4 var(--font-mono);
+  color: var(--ink-3);
+}
+
+.derisk-diff {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font: 400 0.76rem/1.55 var(--font-mono);
+}
+
+.diff-line {
+  display: grid;
+  grid-template-columns: 1.5rem 3.25rem minmax(0, 1fr);
+  align-items: start;
+  padding: 0 0.6rem;
+}
+
+.diff-marker {
+  text-align: center;
+  font-weight: 500;
+  user-select: none;
+}
+
+.diff-num {
+  padding-right: 0.5rem;
+  text-align: right;
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.diff-text {
+  font: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.diff-added {
+  border-left: 2px solid var(--ok);
+}
+
+.diff-added .diff-marker,
+.diff-added .diff-text {
+  color: var(--ok);
+}
+
+.diff-removed {
+  border-left: 2px solid var(--bad);
+}
+
+.diff-removed .diff-marker,
+.diff-removed .diff-text {
+  color: var(--bad);
+}
+
+.diff-hunk {
+  background: var(--paper-sunk);
+  color: var(--signal-ink);
+}
+
+.diff-context {
+  color: var(--ink-2);
+}
+
+.derisk-clean-form {
+  margin-top: 0.35rem;
+  padding: 1rem 0 0;
+  border-top: 1px dashed var(--rule);
+}
+
+.derisk-clean-form .form-row > .field {
+  flex: 1 1 260px;
+}
+
+.derisk-risk {
+  margin: 0.35rem 0 0.2rem;
+}
+
 @media print {
   body {
     background-image: none;

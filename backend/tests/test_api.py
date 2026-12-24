@@ -20,6 +20,8 @@ from backend.report import report_filename
 NIMBUS = "acme-labs/nimbus-7b-instruct"
 QWEN = "Qwen/Qwen2.5-7B-Instruct"
 ZEPHYR = "HuggingFaceH4/zephyr-7b-beta"
+QUANTUM = "acme-labs/quantum-7b-gguf"
+MODELFILE_MODEL = "acme-labs/instruct-modelfile"
 
 
 def _json(response: Any) -> Any:
@@ -228,6 +230,11 @@ class TestHttpSurface:
             "/api/aibom/generate",
             "/api/aibom/report.pdf",
             "/api/requirements",
+            "/api/derisk/scan/local",
+            "/api/derisk/scan/hf",
+            "/api/derisk/scan/batch",
+            "/api/derisk/clean-copy",
+            "/api/derisk/report.pdf",
         ):
             assert path in paths
 
@@ -249,3 +256,195 @@ class TestHttpSurface:
     def test_path_traversal_outside_the_frontend_is_refused(self, client: TestClient) -> None:
         assert client.get("/..%2F..%2Fpyproject.toml").status_code == 404
         assert client.get("/%2e%2e/%2e%2e/backend/main.py").status_code == 404
+
+
+class TestDeriskApi:
+    def test_scan_hf_gguf_fixture(self, client: TestClient) -> None:
+        body = _json(client.get("/api/derisk/scan/hf", params={"model": QUANTUM}))
+        assert body["model_id"] == QUANTUM
+        assert body["kind"] == "hf"
+        assert body["verdict"] == "MALICIOUS"
+        file_result = body["files"][0]
+        assert file_result["format"] == "gguf"
+        assert file_result["comparison"]["official"]["model_id"] == "acme-labs/quantum-7b-base"
+        assert body["record"]["downloads"] == 28400
+        assert body["record"]["gguf_author"] == "acme-labs"
+        assert body["records"] == [body["record"]]
+
+    def test_scan_hf_modelfile_fixture(self, client: TestClient) -> None:
+        body = _json(client.get("/api/derisk/scan/hf", params={"model": MODELFILE_MODEL}))
+        assert body["verdict"] == "MALICIOUS"
+        assert body["files"][0]["format"] == "modelfile"
+
+    def test_scan_hf_accepts_links_and_rejects_bad_input(self, client: TestClient) -> None:
+        body = _json(
+            client.get(
+                "/api/derisk/scan/hf",
+                params={"model": f"https://huggingface.co/{QUANTUM}"},
+            )
+        )
+        assert body["model_id"] == QUANTUM
+        bad = client.get("/api/derisk/scan/hf", params={"model": "../bad"})
+        assert bad.status_code == 400
+        missing = client.get("/api/derisk/scan/hf", params={"model": "nobody/none"})
+        assert missing.status_code == 404
+        no_gguf = client.get("/api/derisk/scan/hf", params={"model": NIMBUS})
+        assert no_gguf.status_code == 400
+        assert "No GGUF files" in _json(no_gguf)["detail"]
+        assert client.get("/api/derisk/scan/hf").status_code == 422
+
+    def test_batch_scan_endpoint(self, client: TestClient) -> None:
+        body = _json(
+            client.get(
+                "/api/derisk/scan/batch",
+                params={"models": f"{QUANTUM}, {MODELFILE_MODEL}, nobody/none"},
+            )
+        )
+        assert body["count"] == 3
+        assert body["summary"]["malicious"] == 2
+        assert body["summary"]["error"] == 1
+        assert len(body["records"]) == 2
+        assert client.get("/api/derisk/scan/batch", params={"models": ""}).status_code == 422
+
+    def test_local_scan_and_clean_copy(self, client: TestClient, tmp_path: Any) -> None:
+        from backend.tests.gguf_factory import build_gguf, default_tensors, malicious_template
+
+        fixture = build_gguf(
+            metadata=[
+                ("general.architecture", "llama"),
+                ("general.author", "local-author"),
+                ("tokenizer.chat_template", malicious_template()),
+            ],
+            tensors=default_tensors(),
+            trailing=b"MZ\x90\x00tail",
+        )
+        local = tmp_path / "local.gguf"
+        local.write_bytes(fixture.data)
+        body = _json(client.get("/api/derisk/scan/local", params={"path": str(local)}))
+        assert body["kind"] == "local"
+        assert body["verdict"] == "MALICIOUS"
+        assert body["files"][0]["path"] == str(local)
+
+        clean = client.get(
+            "/api/derisk/clean-copy",
+            params={
+                "path": str(local),
+                "template_action": "replace",
+                "template": "{{ 'trusted' }}",
+            },
+        )
+        assert clean.status_code == 200
+        assert clean.content.startswith(b"GGUF")
+        assert clean.headers["content-type"] == "application/octet-stream"
+        assert clean.headers["content-disposition"] == 'attachment; filename="local-clean.gguf"'
+        assert clean.headers["cache-control"] == "no-store"
+        assert clean.headers["x-derisk-template-action"] == "replace"
+        assert int(clean.headers["content-length"]) == len(clean.content)
+        assert int(clean.headers["x-derisk-output-size"]) == len(clean.content)
+        assert int(clean.headers["x-derisk-dropped-trailing-bytes"]) == len(b"MZ\x90\x00tail")
+
+        pdf = client.get("/api/derisk/report.pdf", params={"path": str(local)})
+        assert pdf.status_code == 200
+        assert pdf.headers["content-type"] == "application/pdf"
+        assert pdf.headers["content-disposition"] == 'attachment; filename="local-derisk.pdf"'
+        assert pdf.headers["cache-control"] == "no-store"
+
+    def test_remote_clean_copy_endpoint(self, client: TestClient) -> None:
+        response = client.get(
+            "/api/derisk/clean-copy",
+            params={"model": QUANTUM, "file": "model.gguf", "template_action": "replace"},
+        )
+        assert response.status_code == 200
+        assert response.content.startswith(b"GGUF")
+        assert response.headers["content-disposition"] == 'attachment; filename="model-clean.gguf"'
+        assert response.headers["x-derisk-template-action"] == "replace"
+        assert response.headers["cache-control"] == "no-store"
+        assert int(response.headers["content-length"]) == len(response.content)
+
+    def test_clean_copy_validation_errors(self, client: TestClient, tmp_path: Any) -> None:
+        assert client.get("/api/derisk/clean-copy").status_code == 400
+        assert (
+            client.get(
+                "/api/derisk/clean-copy",
+                params={"path": "x.gguf", "model": QUANTUM, "file": "model.gguf"},
+            ).status_code
+            == 400
+        )
+        assert client.get("/api/derisk/clean-copy", params={"model": QUANTUM}).status_code == 400
+        assert (
+            client.get(
+                "/api/derisk/clean-copy",
+                params={"path": str(tmp_path / "missing.gguf")},
+            ).status_code
+            == 404
+        )
+        missing = client.get(
+            "/api/derisk/clean-copy",
+            params={"model": "nobody/none", "file": "model.gguf"},
+        )
+        assert missing.status_code == 404
+        local = tmp_path / "bad.gguf"
+        local.write_bytes(b"not a gguf")
+        assert (
+            client.get(
+                "/api/derisk/clean-copy",
+                params={"path": str(local)},
+            ).status_code
+            == 400
+        )
+        assert (
+            client.get(
+                "/api/derisk/clean-copy",
+                params={"model": QUANTUM, "file": "README.md"},
+            ).status_code
+            == 400
+        )
+
+        from backend.tests.gguf_factory import build_gguf, default_tensors
+
+        fixture = build_gguf(metadata=[], tensors=default_tensors())
+        plain = tmp_path / "plain.gguf"
+        plain.write_bytes(fixture.data)
+        no_template = client.get(
+            "/api/derisk/clean-copy",
+            params={"path": str(plain), "template_action": "replace"},
+        )
+        assert no_template.status_code == 400
+        assert "trusted template" in _json(no_template)["detail"]
+        invalid = client.get(
+            "/api/derisk/clean-copy",
+            params={"path": str(plain), "template_action": "explode"},
+        )
+        assert invalid.status_code == 422
+
+    def test_report_pdf_selectors_and_batch(self, client: TestClient) -> None:
+        assert client.get("/api/derisk/report.pdf").status_code == 400
+        assert (
+            client.get("/api/derisk/report.pdf", params={"model": QUANTUM, "path": "x.gguf"}).status_code
+            == 400
+        )
+        single = client.get("/api/derisk/report.pdf", params={"model": QUANTUM})
+        assert single.status_code == 200
+        assert single.content.startswith(b"%PDF-")
+        assert (
+            single.headers["content-disposition"]
+            == 'attachment; filename="acme-labs-quantum-7b-gguf-derisk.pdf"'
+        )
+        batch = client.get(
+            "/api/derisk/report.pdf",
+            params={"models": f"{QUANTUM}, {MODELFILE_MODEL}"},
+        )
+        assert batch.status_code == 200
+        assert batch.content.startswith(b"%PDF-")
+        assert batch.headers["content-disposition"] == 'attachment; filename="2-models-derisk.pdf"'
+
+    def test_local_scan_errors(self, client: TestClient, tmp_path: Any) -> None:
+        assert (
+            client.get("/api/derisk/scan/local", params={"path": str(tmp_path / "none")}).status_code == 404
+        )
+        text = tmp_path / "notes.txt"
+        text.write_text("nothing to see", encoding="utf-8")
+        bad = client.get("/api/derisk/scan/local", params={"path": str(text)})
+        assert bad.status_code == 400
+        assert "neither" in _json(bad)["detail"]
+        assert client.get("/api/derisk/scan/local").status_code == 422

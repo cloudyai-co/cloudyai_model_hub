@@ -5,7 +5,8 @@ It implements the subset of the public API that the app uses:
 * ``GET /api/models/{id}``                 model metadata (404 for unknown ids)
 * ``GET /api/models/{id}/tree/main``       file tree (404 when the fixture has none)
 * ``GET /api/models``                      search by substring, most downloaded first
-* ``GET /{org}/{name}/raw/main/{path}``    README.md and config.json (404 when absent)
+* ``GET /{org}/{name}/raw/main/{path}``    repository text files (404 when absent)
+* ``GET /{org}/{name}/resolve/main/{path}`` repository files with HTTP Range support
 
 Tests use it in-process through ``httpx.ASGITransport``. ``scripts/mock_hub.py`` serves the same
 app over HTTP so the frontend can be developed offline.
@@ -14,11 +15,12 @@ app over HTTP so the frontend can be developed offline.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, Query
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi import FastAPI, Query, Request
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
 
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 
@@ -101,6 +103,15 @@ def create_fake_hub(
         matches.sort(key=lambda item: item.get("downloads", 0), reverse=direction < 0)
         return JSONResponse(matches[:limit])
 
+    def _model_file(entry: dict[str, Any], path: str) -> Path | None:
+        directory = entry["dir"].resolve()
+        candidate = (directory / path).resolve()
+        try:
+            candidate.relative_to(directory)
+        except ValueError:
+            return None
+        return candidate if candidate.is_file() else None
+
     @app.get("/{org}/{name}/raw/main/{path:path}")
     def raw(org: str, name: str, path: str) -> Any:
         model_id = f"{org}/{name}"
@@ -108,11 +119,53 @@ def create_fake_hub(
         if key in raw_status:
             return PlainTextResponse("injected", status_code=raw_status[key])
         entry = models.get(model_id)
-        if entry is None or path not in {"README.md", "config.json"}:
+        if entry is None:
             return PlainTextResponse("Not Found", status_code=404)
-        file_path = entry["dir"] / path
-        if not file_path.exists():
+        file_path = _model_file(entry, path)
+        if file_path is None:
             return PlainTextResponse("Not Found", status_code=404)
-        return PlainTextResponse(file_path.read_text(encoding="utf-8"))
+        try:
+            return PlainTextResponse(file_path.read_text(encoding="utf-8"))
+        except UnicodeDecodeError:
+            return Response(content=file_path.read_bytes(), media_type="application/octet-stream")
+
+    @app.get("/{org}/{name}/resolve/main/{path:path}")
+    def resolve(org: str, name: str, path: str, request: Request) -> Any:
+        model_id = f"{org}/{name}"
+        entry = models.get(model_id)
+        if entry is None:
+            return Response(status_code=404)
+        file_path = _model_file(entry, path)
+        if file_path is None:
+            return Response(status_code=404)
+        data = file_path.read_bytes()
+        total = len(data)
+        header = request.headers.get("range", "")
+        match = re.match(r"^bytes=(\d+)-(\d*)$", header.strip())
+        if match:
+            start = int(match.group(1))
+            end = int(match.group(2)) if match.group(2) else total - 1
+            if start >= total:
+                return Response(
+                    status_code=416,
+                    headers={"Content-Range": f"bytes */{total}", "Accept-Ranges": "bytes"},
+                )
+            end = min(end, total - 1)
+            chunk = data[start : end + 1]
+            return Response(
+                content=chunk,
+                status_code=206,
+                media_type="application/octet-stream",
+                headers={
+                    "Content-Range": f"bytes {start}-{end}/{total}",
+                    "Accept-Ranges": "bytes",
+                    "Content-Length": str(len(chunk)),
+                },
+            )
+        return Response(
+            content=data,
+            media_type="application/octet-stream",
+            headers={"Accept-Ranges": "bytes"},
+        )
 
     return app

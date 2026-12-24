@@ -70,6 +70,7 @@ function statement() {
       { class: "actions" },
       linkButton("Generate an AIBOM", routeHref("aibom"), { variant: "primary", iconName: "arrow" }),
       linkButton("Estimate capacity", routeHref("selection"), { iconName: "arrow" }),
+      linkButton("Run a DE-risk scan", routeHref("derisk"), { iconName: "search" }),
     ),
   );
 }

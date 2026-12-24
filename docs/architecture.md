@@ -1,6 +1,6 @@
 # Architecture
 
-CloudyAI Model Hub is one FastAPI application. It serves a JSON API and a static frontend. It reads public metadata from the Hugging Face Hub and produces three things: a CycloneDX 1.6 AI Bill of Materials (AIBOM), a PDF report of that AIBOM, and a capacity estimate for running the model. Nothing is written to a database or to disk while a request is handled.
+CloudyAI Model Hub is one FastAPI application. It serves a JSON API and a static frontend. It reads public metadata from the Hugging Face Hub and produces four things: a CycloneDX 1.6 AI Bill of Materials (AIBOM), a PDF report of that AIBOM, a capacity estimate for running the model, and a DE-risk scan of GGUF files, Ollama Modelfiles and chat templates. Nothing is written to a database or to disk while a request is handled.
 
 ## System overview
 
@@ -14,13 +14,22 @@ FastAPI application: backend/main.py
   ├─ /api/aibom/generate                              JSON AIBOM and completeness
   ├─ /api/aibom/report.pdf                            PDF with the BOM attached
   ├─ /api/requirements                                memory, hardware, complexity
+  ├─ /api/derisk/scan/{local,hf,batch}                GGUF/Modelfile/template scans
+  ├─ /api/derisk/clean-copy                           rebuilt GGUF preserving weights
+  ├─ /api/derisk/report.pdf                           DE-risk PDF with derisk.json attached
   └─ "/"  StaticFiles(frontend/)                      mounted last
 
   hf_client.fetch_bundle() ──► Hugging Face Hub API (HF_ENDPOINT)
         │   in-memory TTL cache (cache.py), successful responses only
         ├─► aibom.py      build_aibom(), score_completeness()
         ├─► capacity.py   build_requirements_report(), recommend_hardware()
-        └─► report.py     render_report_pdf()   (reportlab, then pypdf attaches the BOM)
+        ├─► derisk.py     scan_huggingface_model(), scan_local_file(), clean copy
+        │       ├─► gguf.py            GGUF v2/v3 parser + layout
+        │       ├─► template_scan.py   Jinja-like AST + risk rules
+        │       ├─► modelfile.py       Ollama Modelfile parser/scanner
+        │       ├─► derisk_layout.py   padding, gaps, trailing data
+        │       └─► derisk_diff.py     visible diffs + official template comparison
+        └─► report.py / derisk_report.py   reportlab PDFs + pypdf attachments
 ```
 
 ## Request flows
@@ -41,6 +50,15 @@ The same steps run, then `render_report_pdf()` draws the report with reportlab a
 
 This route fetches the model metadata, the README and `config.json`, but not the file tree. `build_requirements_report()` computes the parameter count, memory, hardware fit and complexity. A second Hub request searches for models with the same `model_type`, which become the alternatives. If that search fails, the list is empty and the estimate is still returned.
 
+### DE-risk scans: `/api/derisk/*`
+
+1. **Local file.** `scan_local_file()` decides from the magic bytes and name whether the path is a GGUF file or an Ollama Modelfile. GGUF parsing (`gguf.py`) reads the header, metadata entries and tensor directory without loading tensor payloads. `derisk_layout.py` inspects alignment padding, inter-tensor gaps and bytes after the last tensor for non-zero content and executable/archive/script signatures. Each `tokenizer.chat_template*` metadata value is parsed and scanned (`template_scan.py`), and Modelfile `TEMPLATE`, `SYSTEM` and `MESSAGE` blocks are scanned with the same rules (`modelfile.py`).
+2. **Hugging Face model.** The model metadata and tree are fetched normally. Each `.gguf` file is inspected with bounded HTTP `Range` requests: a progressive read of the header/metadata and alignment padding (initial 256 KiB, maximum 32 MiB), a 64 KiB end-of-file sample, and at most 4 KiB from the trailing-data start. Weight payloads and inter-tensor gaps are never downloaded. A clean remote result is therefore `INCOMPLETE`, not `CLEAN`. Up to 8 GGUF files and 4 Modelfiles are scanned per repository; batches accept up to 25 model ids.
+3. **Official template.** Base model ids come from GGUF `general.base_model.*` metadata and Hub `cardData`/`base_model:*` tags. `fetch_tokenizer_templates()` reads `tokenizer_config.json`, `chat_template.json` and `chat_template.jinja` from the base model first, then falls back to the repository itself. Embedded templates are compared by name (or to the default official template) with `derisk_diff.py`; diffs return structured line records plus unified diff text, escaping control and invisible Unicode characters so changes stay visible.
+4. **Findings record.** Every scan produces a record with the model id, created/surfaced dates, downloads, Hub and GGUF authors, flagged files and malicious/suspicious templates. Batch scans collect the flagged records.
+5. **Clean copy.** `gguf.py` rebuilds a GGUF from its parts: rewrite the header and kept metadata (duplicates keep the first value), drop/strip/replace templates, copy the tensor directory, zero alignment and inter-tensor padding, copy tensor payloads and drop everything after the last tensor. Relative tensor offsets are unchanged. Local rebuilds stream from disk; remote rebuilds stream bounded Range reads into the response and never store the file. Unknown quantization types, truncated payloads and overlapping or misaligned tensors are rejected before rebuilding.
+6. **PDF.** `derisk_report.py` reuses the AIBOM report fonts, palette and layout conventions; the complete scan JSON is attached as `derisk.json` (also for batch reports).
+
 ## Backend modules
 
 | Module | Responsibility |
@@ -52,6 +70,13 @@ This route fetches the model metadata, the README and `config.json`, but not the
 | `aibom.py` | CycloneDX 1.6 builder, README section extraction, file roles, completeness checks and levels. |
 | `capacity.py` | Parameter estimate from `config.json`, memory formula, precision table, accelerator catalogue, throughput, complexity rules. |
 | `report.py` | PDF layout, bundled fonts, CJK fallback, the file digest and checklist sections, and the attachment. |
+| `gguf.py` | GGUF v2/v3 container parser, metadata/template extraction, duplicate-key tracking, aggregate tensor sizes, layout accounting and clean-copy rebuild/streaming. |
+| `template_scan.py` | Jinja-like lexer/parser/AST, constant folding, split-command joining, forced tool call, conditional logic bomb/date-trigger checks, hidden Unicode/encoded blob checks and the rule families. |
+| `modelfile.py` | Lenient Ollama Modelfile parser and scanner using the template rules on `TEMPLATE`, `SYSTEM` and `MESSAGE` blocks. |
+| `derisk_layout.py` | Local and remote analysis of alignment padding, inter-tensor gaps, trailing data, non-zero bytes, previews and executable/archive/script signatures. |
+| `derisk_diff.py` | Visible template line diffs, unified diff, line-ending/hidden-character escaping and official-template comparison. |
+| `derisk.py` | Local/remote scanning orchestration, base-model/official-template discovery, findings records, batch scans and local/remote clean-copy downloads. |
+| `derisk_report.py` | DE-risk single and batch PDF rendering with `derisk.json` attached, sharing the AIBOM fonts, palette and cover/body conventions. |
 
 **Errors.** Invalid model ids return `400`. Hub failures keep their own status codes (`403`, `404`, `429`, `502`), each with a short message written for people. FastAPI returns `422` for invalid query parameters. `build_requirements_report()` raises `ValueError` when no parameter count can be found, which the route maps to `422`.
 
@@ -65,11 +90,11 @@ This route fetches the model metadata, the README and `config.json`, but not the
 ## Frontend
 
 - `main.js` starts the app. It applies the saved theme, starts the router, and fills the footer version from `/api/health`.
-- `router.js` maps hash routes to views: `#/` for the overview, `#/aibom?model=…` for the AIBOM datasheet, and `#/selection` for model selection, with its search and capacity settings in the query string. Each render aborts the previous view's pending requests with an `AbortController`.
+- `router.js` maps hash routes to views: `#/` for the overview, `#/aibom?model=…` for the AIBOM datasheet, `#/selection` for model selection and `#/derisk` for DE-risk scans (`model`, `path`, `models` and `base` parameters), with search and capacity settings in the query string. Each render aborts the previous view's pending requests with an `AbortController`.
 - `api.js` wraps `fetch` with a 60-second timeout and turns error responses into `ApiError` values that carry the server's message. `downloadFile()` fetches the PDF or JSON as a Blob and saves it through a temporary object URL.
 - `dom.js` provides `h()`, `svg()`, `icon()`, `append()`, `clear()` and `copyText()`. Text is always set with `textContent`.
 - `components/` holds the reusable parts: buttons, fields, tables, badges, the checklist, alerts, and the completeness ruler (`ruler.js`).
-- `views/` holds the screens: `overview.js`, `aibom.js` with `datasheet.js`, and `selection.js`.
+- `views/` holds the screens: `overview.js`, `aibom.js` with `datasheet.js`, `selection.js`, and `derisk.js` for scans, visible diffs, findings records and clean-copy downloads.
 - `format.js` holds the number, size and date formatting. `theme.js` stores the choice in `localStorage` under `cloudyai-theme`.
 
 ## Design system
@@ -109,3 +134,4 @@ The interface is laid out as an engineering datasheet, not as a dashboard.
 4. **Standards first.** The BOM is CycloneDX 1.6, checked in the tests against the vendored schemas. Hugging Face-specific data goes into `hf:*` properties, so the standard fields stay clean.
 5. **Renamed PDF fonts.** The PDF uses renamed TrueType subsets of IBM Plex, because the OFL does not allow modified versions to use the reserved name "Plex". See [fonts-and-licences.md](fonts-and-licences.md).
 6. **Labelled heuristics.** Estimates, scores and complexity ratings state their method and their reasons, so people can judge them for themselves.
+7. **DE-risk is in-repo and honest about coverage.** GGUF parsing, template scanning, diffing and clean-copy rebuilding have no extra runtime dependency; the rule families and behavioral concepts are borrowed from GGUF Radar (Root0ne/gguf-radar, MIT code; rules and assets CC BY 4.0). Remote scans are bounded and report `INCOMPLETE` when nothing is found because weights were not read. Clean copies preserve tensor bytes and relative offsets, and unsupported layouts fail with a clear error rather than producing a truncated file.

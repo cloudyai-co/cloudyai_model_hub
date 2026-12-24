@@ -22,7 +22,7 @@ import logging
 import re
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -36,6 +36,11 @@ MAX_MODEL_ID_LENGTH = 140
 MAX_README_CHARS = 500_000
 MAX_CONFIG_BYTES = 1_000_000
 MAX_TREE_PAGES = 10
+MAX_RANGE_BYTES = 64 * 1024 * 1024
+MAX_TOKENIZER_CONFIG_CHARS = 2_000_000
+MAX_CHAT_TEMPLATE_CHARS = 500_000
+_CACHEABLE_RANGE_BYTES = 8 * 1024 * 1024
+_CONTENT_RANGE_RE = re.compile(r"^bytes (\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
 
 _SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 _HOST_PREFIX_RE = re.compile(r"^(?:https?://)?(?:www\.)?(?:huggingface\.co|hf\.co)(?:/|$)", re.IGNORECASE)
@@ -163,14 +168,22 @@ def _headers(token: str | None) -> dict[str, str]:
     return headers
 
 
-async def _get(url: str, token: str | None, params: dict[str, Any] | None = None) -> httpx.Response:
+async def _get(
+    url: str,
+    token: str | None,
+    params: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+) -> httpx.Response:
     """GET ``url``. Network-level failures become :class:`HubUnavailableError`."""
     settings = get_settings()
+    request_headers = _headers(token)
+    if headers:
+        request_headers.update(headers)
     try:
         async with httpx.AsyncClient(
             timeout=settings.http_timeout_seconds,
             follow_redirects=True,
-            headers=_headers(token),
+            headers=request_headers,
             transport=_TRANSPORT,
         ) as client:
             return await client.get(url, params=params)
@@ -221,7 +234,8 @@ async def _fetch_raw_text(model_id: str, path: str, token: str | None, max_chars
     if cached is not None:
         return cached
     try:
-        response = await _get(f"{hub_base_url()}/{model_id}/raw/main/{path}", token)
+        safe_path = quote(path, safe="/")
+        response = await _get(f"{hub_base_url()}/{model_id}/raw/main/{safe_path}", token)
     except HubUnavailableError:
         return None
     if response.status_code != 200:
@@ -307,3 +321,181 @@ async def search_models(query: str, limit: int = 8, token: str | None = None) ->
     results = [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
     _cache.set(key, results)
     return results
+
+
+@dataclass
+class RangeResult:
+    """A bounded byte range returned by ``/resolve/`` Requests."""
+
+    data: bytes
+    start: int
+    end: int
+    total: int | None
+    status: int
+
+
+def _resolve_url(model_id: str, path: str) -> str:
+    return f"{hub_base_url()}/{model_id}/resolve/main/{quote(path, safe='/')}"
+
+
+async def fetch_range(
+    model_id: str,
+    path: str,
+    start: int,
+    end: int,
+    token: str | None = None,
+) -> RangeResult | None:
+    """Fetch the inclusive byte range ``start..end`` of one repository file.
+
+    Only a bounded number of bytes is requested. Files that are missing (404) return ``None``;
+    other non-success responses raise :class:`HubUnavailableError`. If the server ignores Range
+    and sends the whole file, only the requested slice is returned.
+    """
+    if start < 0 or end < start:
+        raise ValueError("Invalid byte range")
+    requested = end - start + 1
+    if requested > MAX_RANGE_BYTES:
+        raise ValueError(f"Byte range exceeds the {MAX_RANGE_BYTES}-byte limit")
+    cache_key = ("range", model_id, path, start, end, _token_fingerprint(token))
+    cached = _cache.get(cache_key)
+    if cached is not None:
+        return cached
+    response = await _get(
+        _resolve_url(model_id, path),
+        token,
+        headers={"Range": f"bytes={start}-{end}", "Accept": "*/*"},
+    )
+    status = response.status_code
+    if status == 416:
+        total = None
+        header = response.headers.get("content-range", "")
+        if header.startswith("bytes */") and header[7:].isdigit():
+            total = int(header[7:])
+        return RangeResult(data=b"", start=start, end=start - 1, total=total, status=416)
+    if status == 404:
+        return None
+    if status not in {200, 206}:
+        if status in {401, 403}:
+            raise HubGatedError(
+                f"'{model_id}' is gated or private. Accept its terms on Hugging Face. If you run your own "
+                "instance, set HF_TOKEN on the server."
+            )
+        if status == 429:
+            raise HubRateLimitError("Hugging Face is rate-limiting requests. Please wait a minute and retry.")
+        raise HubUnavailableError(f"Hugging Face returned an unexpected response (HTTP {status}).")
+    content = response.content
+    total: int | None = None
+    if status == 206:
+        header = response.headers.get("content-range", "")
+        match = _CONTENT_RANGE_RE.match(header.strip())
+        if match:
+            start = int(match.group(1))
+            end = int(match.group(2))
+            if match.group(3) != "*":
+                total = int(match.group(3))
+        else:
+            if len(content) < requested:
+                end = start + max(0, len(content) - 1)
+        data = content
+    else:
+        total = len(content)
+        data = content[start : end + 1]
+        end = start + len(data) - 1 if data else start - 1
+    result = RangeResult(data=data, start=start, end=end, total=total, status=status)
+    if len(data) <= _CACHEABLE_RANGE_BYTES:
+        _cache.set(cache_key, result)
+    return result
+
+
+def _extract_chat_templates(value: Any, source: str) -> list[dict[str, Any]]:
+    """Normalise the ``chat_template`` shapes used in tokenizer config files."""
+    templates: list[dict[str, Any]] = []
+
+    def add(name: str, template: Any) -> None:
+        if not isinstance(template, str) or not template.strip():
+            return
+        cleaned = name.strip() or "default"
+        if any(item["name"] == cleaned for item in templates):
+            return
+        key = "tokenizer.chat_template" if cleaned == "default" else f"tokenizer.chat_template.{cleaned}"
+        templates.append({"name": cleaned, "key": key, "text": template, "source": source})
+
+    if isinstance(value, str):
+        add("default", value)
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            if isinstance(item, str):
+                add("default" if index == 0 else f"template_{index + 1}", item)
+            elif isinstance(item, dict):
+                name = item.get("name") or ("default" if index == 0 else f"template_{index + 1}")
+                add(str(name), item.get("template", item.get("chat_template")))
+    elif isinstance(value, dict):
+        if isinstance(value.get("template"), str):
+            add(str(value.get("name") or "default"), value.get("template"))
+        else:
+            for name, item in value.items():
+                add(str(name), item)
+    return templates
+
+
+async def fetch_tokenizer_templates(model_id: str, token: str | None = None) -> dict[str, Any]:
+    """Read the official chat templates published in a repository's tokenizer files.
+
+    Looks at ``tokenizer_config.json``, ``chat_template.json`` and ``chat_template.jinja``. Missing
+    files are ignored, so an empty ``templates`` list simply means none were published.
+    """
+    key = ("templates", model_id, _token_fingerprint(token))
+    cached = _cache.get(key)
+    if cached is not None:
+        return cached
+    templates: list[dict[str, Any]] = []
+    files: list[str] = []
+    config_text = await _fetch_raw_text(model_id, "tokenizer_config.json", token, MAX_TOKENIZER_CONFIG_CHARS)
+    if config_text:
+        files.append("tokenizer_config.json")
+        try:
+            config = json.loads(config_text)
+        except ValueError:
+            config = None
+        if isinstance(config, dict):
+            for item in _extract_chat_templates(config.get("chat_template"), "tokenizer_config.json"):
+                if not any(existing["name"] == item["name"] for existing in templates):
+                    templates.append(item)
+    json_text = await _fetch_raw_text(model_id, "chat_template.json", token, MAX_TOKENIZER_CONFIG_CHARS)
+    if json_text:
+        files.append("chat_template.json")
+        try:
+            chat_config = json.loads(json_text)
+        except ValueError:
+            chat_config = None
+        if isinstance(chat_config, dict):
+            value = chat_config.get("chat_template", chat_config)
+            for item in _extract_chat_templates(value, "chat_template.json"):
+                if not any(existing["name"] == item["name"] for existing in templates):
+                    templates.append(item)
+    jinja_text = await _fetch_raw_text(model_id, "chat_template.jinja", token, MAX_CHAT_TEMPLATE_CHARS)
+    if jinja_text and jinja_text.strip():
+        files.append("chat_template.jinja")
+        if not any(existing["name"] == "default" for existing in templates):
+            templates.insert(
+                0,
+                {
+                    "name": "default",
+                    "key": "tokenizer.chat_template",
+                    "text": jinja_text,
+                    "source": "chat_template.jinja",
+                },
+            )
+    result = {
+        "model_id": model_id,
+        "templates": templates,
+        "files": files,
+        "found": bool(templates),
+    }
+    _cache.set(key, result)
+    return result
+
+
+async def fetch_modelfile_text(model_id: str, path: str, token: str | None = None) -> str | None:
+    """Fetch a repository Modelfile (bounded to one megabyte of text)."""
+    return await _fetch_raw_text(model_id, path, token, 1_000_000)

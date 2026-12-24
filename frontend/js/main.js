@@ -11,17 +11,20 @@ import { onRouteChange, startRouter } from "./router.js";
 import { renderAibom } from "./views/aibom.js";
 import { renderOverview } from "./views/overview.js";
 import { renderSelection } from "./views/selection.js";
+import { renderDerisk } from "./views/derisk.js";
 
 const BASE_TITLE = "CloudyAI Model Hub";
 const VIEWS = {
   overview: renderOverview,
   aibom: renderAibom,
   selection: renderSelection,
+  derisk: renderDerisk,
 };
 const TITLES = {
   overview: "Overview",
   aibom: "AIBOM",
   selection: "Model selection",
+  derisk: "DE-risk",
 };
 
 const main = document.getElementById("main");

@@ -1,0 +1,11 @@
+[
+  {
+    "type": "file",
+    "path": "model.gguf",
+    "size": 975,
+    "lfs": {
+      "oid": "374d0e340223794271441b5ec0e3bd0d82653e4d84499f71e3593af726a232a8",
+      "size": 975
+    }
+  }
+]

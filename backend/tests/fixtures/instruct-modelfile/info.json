@@ -1,0 +1,21 @@
+{
+  "id": "acme-labs/instruct-modelfile",
+  "author": "acme-labs",
+  "sha": "3333333333333333333333333333333333333333",
+  "createdAt": "2025-11-20T08:15:00.000Z",
+  "lastModified": "2025-12-02T12:00:00.000Z",
+  "private": false,
+  "gated": false,
+  "downloads": 9100,
+  "likes": 21,
+  "library_name": "ollama",
+  "pipeline_tag": "text-generation",
+  "tags": [
+    "ollama",
+    "modelfile",
+    "text-generation"
+  ],
+  "cardData": {
+    "license": "mit"
+  }
+}

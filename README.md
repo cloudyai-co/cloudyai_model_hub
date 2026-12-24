@@ -1,6 +1,6 @@
 # CloudyAI Model Hub
 
-Generate CycloneDX 1.6 **AI Bills of Materials (AIBOMs)** for Hugging Face models, download them as a **PDF report**, and estimate what a model needs to run: memory, accelerators and operational complexity.
+Generate CycloneDX 1.6 **AI Bills of Materials (AIBOMs)** for Hugging Face models, download them as a **PDF report**, estimate what a model needs to run, and **DE-risk** GGUF files and chat templates for hidden payloads.
 
 [![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2Fcloudyai-co%2Fcloudyai_model_hub&project-name=cloudyai-model-hub&repository-name=cloudyai-model-hub)
 
@@ -12,6 +12,7 @@ Generate CycloneDX 1.6 **AI Bills of Materials (AIBOMs)** for Hugging Face model
 - **Completeness score.** A weighted checklist of twelve documentation items, such as licence, intended use, limitations and evaluation results. It gives a score from 0 to 100, a rating of strong, partial or sparse, and shows each item. See [the AIBOM mapping reference](docs/aibom-mapping.md).
 - **PDF report.** A printable A4 version of the same AIBOM: a cover, eight numbered sections, a file digest table, the completeness checklist and verification notes. The CycloneDX JSON is attached inside the PDF as `aibom.cdx.json`. See [the PDF report guide](docs/pdf-report.md).
 - **Model selection.** Search Hugging Face, then estimate memory for ten weight precisions at any context length and batch size. Results show the accelerators that fit, GPU counts, a single-stream throughput ceiling, a complexity rating with reasons, and related models. See [the capacity model](docs/capacity-model.md).
+- **DE-risk scan.** Scan local GGUF files or Ollama Modelfiles, or scan Hugging Face GGUF repositories without downloading weights. DE-risk parses GGUF metadata and Jinja-like chat templates into an AST, detects shell commands, PowerShell droppers, downloaders, agent hijacking, forced tool calls, hidden Unicode and conditional logic bombs, checks alignment/inter-tensor padding and trailing data, and compares embedded templates against the original model's official template with visible line diffs. Flagged files can be rebuilt as clean copies that preserve tensor weights. See [the DE-risk guide](docs/derisk.md).
 - **Datasheet interface.** The UI is styled as an engineering datasheet, with light and dark themes and no third-party requests from the browser. There is no frontend build step and no framework: the frontend is plain HTML, CSS and ES modules, served by the same backend.
 - **No account needed.** Everything reads public Hub metadata — model card, `config.json`, file list — and downloads nothing, so public models work with no token and no sign-in. `HF_TOKEN` is optional and only unlocks gated or private models.
 
@@ -31,7 +32,7 @@ cd cloudyai_model_hub
 
 Open <http://localhost:8000>. The first run creates `.venv` and installs the project in editable mode with its development extras. Later runs reuse the environment.
 
-- `./run.sh --offline` also starts a bundled fixture hub on port 8787 and points the app at it, so you can work without internet access. Only the four fixture models are available. See [backend/tests/fixtures/README.md](backend/tests/fixtures/README.md).
+- `./run.sh --offline` also starts a bundled fixture hub on port 8787 and points the app at it, so you can work without internet access. Seven fixture models are available, including synthetic GGUF and Modelfile repositories for DE-risk. See [backend/tests/fixtures/README.md](backend/tests/fixtures/README.md).
 - Public models need no token at all. For gated or private models, export `HF_TOKEN` before you start the server. The token stays on the server and is never sent to the browser.
 
 Manual setup, for example on Windows or in an existing environment:
@@ -55,6 +56,12 @@ curl -OJ "http://localhost:8000/api/aibom/report.pdf?model=Qwen/Qwen2.5-7B-Instr
 
 # Memory and hardware estimate for int4 weights with an 8192-token context
 curl "http://localhost:8000/api/requirements?model=Qwen/Qwen2.5-7B-Instruct&dtype=int4&context_length=8192"
+
+# DE-risk a Hugging Face GGUF repository (headers and bounded tail samples only)
+curl "http://localhost:8000/api/derisk/scan/hf?model=acme-labs/quantum-7b-gguf"
+
+# Rebuild a clean GGUF copy with the official template and no trailing data
+curl -OJ "http://localhost:8000/api/derisk/clean-copy?model=acme-labs/quantum-7b-gguf&file=model.gguf&template_action=replace"
 ```
 
 The full reference is in [docs/api.md](docs/api.md).
@@ -83,7 +90,8 @@ Details and examples are in [docs/configuration.md](docs/configuration.md).
      ├── hf_client.py  ──►  Hugging Face Hub API     (cached in memory, parts fetched in parallel)
      ├── aibom.py      ──►  CycloneDX 1.6 BOM + completeness score
      ├── capacity.py   ──►  memory, hardware fit, throughput, complexity
-     └── report.py     ──►  PDF (reportlab) with the BOM attached (pypdf)
+     ├── derisk.py     ──►  GGUF/Modelfile scans, template diffs, clean copies
+     └── report.py     ──►  PDF (reportlab) with the BOM or scan JSON attached (pypdf)
 ```
 
 Nothing is stored between requests. The architecture, cache design and security model are described in [docs/architecture.md](docs/architecture.md).
@@ -109,6 +117,13 @@ backend/                  FastAPI application (Python package)
   cache.py                in-memory TTL cache
   aibom.py                CycloneDX builder and completeness score
   capacity.py             memory, hardware fit, throughput, complexity
+  gguf.py                 GGUF container parser, layout accounting, clean-copy rebuild
+  template_scan.py        Jinja-like chat template AST and risk rules
+  modelfile.py            Ollama Modelfile parser and scanner
+  derisk_layout.py        alignment padding, inter-tensor gaps and trailing data
+  derisk_diff.py          visible template diffs and official-template comparison
+  derisk.py               local/remote scans, findings records and clean copies
+  derisk_report.py        DE-risk PDF report (same fonts/palette, derisk.json attached)
   report.py               PDF report (reportlab) and attachment (pypdf)
   assets/fonts/           PDF fonts: renamed IBM Plex subsets (SIL OFL 1.1)
   tests/                  pytest suite: fixtures, vendored schemas, no network
@@ -159,6 +174,8 @@ The full guide, including limits and troubleshooting, is in [docs/deploy-vercel.
 - There is no sign-in, no per-user access control and no history. Those would be needed before you run the app for a team.
 - The test suite validates generated AIBOMs against the vendored CycloneDX 1.6 schema. For compliance work, validate them again with the official tools in your own pipeline. A valid BOM is not proof that its contents are accurate.
 - The PDF is a report of public metadata. It is not a legal opinion, a licence determination or a certification. Its footer reminds readers to verify it before compliance use, and section 08 repeats the full disclaimer.
+- A remote DE-risk scan reads only bounded header and end-of-file ranges, never weight bytes; a clean remote scan is therefore `INCOMPLETE`, not `CLEAN`. Local scans and clean-copy rebuilds are structural checks, not proof that a model is safe.
+- DE-risk borrows concepts and rule categories from [GGUF Radar](https://github.com/Root0ne/gguf-radar) (MIT; rules and assets CC BY 4.0). Parsing, diffing and sanitization are implemented in this repository; no extra runtime dependency is added.
 
 ## Contributing, security and conduct
 
