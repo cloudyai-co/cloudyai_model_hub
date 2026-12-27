@@ -10,8 +10,10 @@ downloaded during a scan, so a clean remote result is reported as ``INCOMPLETE``
 
 from __future__ import annotations
 
+import asyncio
 import re
 import struct
+import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -31,6 +33,9 @@ from .template_scan import analyze_template, risk_from_findings
 
 REMOTE_HEADER_CHUNK = 256 * 1024
 REMOTE_HEADER_MAX = 32 * 1024 * 1024
+REMOTE_SCAN_HEADER_LIMIT = 6 * 1024 * 1024
+REMOTE_SCAN_BYTE_BUDGET = 8 * 1024 * 1024
+REMOTE_SCAN_DEADLINE_SECONDS = 20.0
 REMOTE_TRAILING_SAMPLE = 4096
 REMOTE_COPY_CHUNK = 8 * 1024 * 1024
 MAX_REMOTE_GGUF_FILES = 8
@@ -49,6 +54,48 @@ _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 class DeriskError(ValueError):
     """Input or file problem that should be shown to the caller."""
+
+
+class RemoteBudgetExceeded(gguf.GGUFError):
+    """A bounded remote scan ran out of its metadata byte or time budget."""
+
+
+class RemoteReadBudget:
+    """Shared byte and time budget for the Range reads of one remote scan.
+
+    The first file is read with the full budget. Once bytes or time run out, callers fall back to
+    the Hub's GGUF metadata instead of letting a huge tokenizer vocabulary blow past the API timeout.
+    """
+
+    def __init__(self, max_bytes: int, deadline_seconds: float) -> None:
+        self.remaining = max_bytes
+        self.deadline = time.monotonic() + deadline_seconds
+        self._lock = asyncio.Lock()
+
+    async def fetch_range(
+        self,
+        model_id: str,
+        path: str,
+        start: int,
+        end: int,
+        token: str | None,
+    ) -> hf_client.RangeResult | None:
+        length = end - start + 1
+        async with self._lock:
+            remaining_time = self.deadline - time.monotonic()
+            if remaining_time <= 0:
+                raise RemoteBudgetExceeded("The remote metadata time budget was exhausted.")
+            if length > self.remaining:
+                raise RemoteBudgetExceeded("The remote metadata byte budget was exhausted.")
+            self.remaining -= length
+        timeout = max(0.25, remaining_time)
+        try:
+            return await asyncio.wait_for(
+                hf_client.fetch_range(model_id, path, start, end, token),
+                timeout=timeout,
+            )
+        except TimeoutError as exc:
+            raise RemoteBudgetExceeded("The remote metadata time budget was exhausted.") from exc
 
 
 def _now() -> str:
@@ -825,11 +872,23 @@ async def _fetch_remote_header(
     path: str,
     size_hint: int | None,
     token: str | None,
+    *,
+    budget: RemoteReadBudget | None = None,
+    header_limit: int = REMOTE_HEADER_MAX,
 ) -> tuple[gguf.GGUFInfo, bytes, int]:
-    first_len = min(size_hint, REMOTE_HEADER_CHUNK) if size_hint else REMOTE_HEADER_CHUNK
+    async def read_range(start: int, end: int) -> hf_client.RangeResult | None:
+        if budget is not None:
+            return await budget.fetch_range(model_id, path, start, end, token)
+        return await hf_client.fetch_range(model_id, path, start, end, token)
+
+    first_len = (
+        min(size_hint, REMOTE_HEADER_CHUNK, header_limit)
+        if size_hint
+        else min(REMOTE_HEADER_CHUNK, header_limit)
+    )
     if first_len <= 0:
         raise gguf.GGUFError("The GGUF file is empty.")
-    response = await hf_client.fetch_range(model_id, path, 0, first_len - 1, token)
+    response = await read_range(0, first_len - 1)
     if response is None or response.status == 416:
         raise gguf.GGUFError("The GGUF file could not be read from Hugging Face.")
     if not response.data:
@@ -842,23 +901,29 @@ async def _fetch_remote_header(
     if total <= 0:
         raise gguf.GGUFError("The GGUF file is empty.")
     info: gguf.GGUFInfo | None = None
-    for _ in range(18):
+    for _ in range(24):
         try:
             info = gguf.parse_gguf_bytes(bytes(prefix), file_size=total, allow_partial=True)
             break
         except gguf.GGUFTruncatedError as exc:
             if len(prefix) >= total:
                 raise gguf.GGUFError("The GGUF header is truncated at the end of the file.") from exc
-            if exc.needed > REMOTE_HEADER_MAX:
-                raise gguf.GGUFError(
-                    f"The GGUF header needs {exc.needed:,} bytes, above the "
-                    f"{REMOTE_HEADER_MAX:,}-byte remote read limit."
+            if exc.needed > header_limit:
+                raise RemoteBudgetExceeded(
+                    f"The GGUF metadata needs at least {exc.needed:,} bytes, above the "
+                    f"{header_limit:,}-byte remote scan limit."
                 ) from exc
-            target = min(total, max(exc.needed + 1024, len(prefix) * 2, len(prefix) + 4096))
-            target = min(target, REMOTE_HEADER_MAX)
+            step = min(len(prefix) * 4, 4 * 1024 * 1024)
+            target = min(
+                total,
+                header_limit,
+                max(exc.needed + 1024, len(prefix) + max(4096, step)),
+            )
             if target <= len(prefix):
-                raise gguf.GGUFError("The GGUF header exceeds the bounded remote read limit.") from exc
-            chunk = await hf_client.fetch_range(model_id, path, len(prefix), target - 1, token)
+                raise RemoteBudgetExceeded(
+                    f"The GGUF metadata exceeds the {header_limit:,}-byte remote scan limit."
+                ) from exc
+            chunk = await read_range(len(prefix), target - 1)
             if chunk is None or not chunk.data:
                 raise gguf.GGUFError("The GGUF header could not be read from Hugging Face.") from exc
             prefix.extend(chunk.data)
@@ -868,12 +933,15 @@ async def _fetch_remote_header(
         raise gguf.GGUFError("The GGUF header could not be parsed within the bounded read.")
     needed_header = min(info.data_start, total)
     if len(prefix) < needed_header:
-        target = min(needed_header, REMOTE_HEADER_MAX)
-        if target > len(prefix):
-            chunk = await hf_client.fetch_range(model_id, path, len(prefix), target - 1, token)
-            if chunk is None or not chunk.data:
-                raise gguf.GGUFError("The GGUF alignment padding could not be read.")
-            prefix.extend(chunk.data)
+        if needed_header > header_limit:
+            raise RemoteBudgetExceeded(
+                f"The GGUF header needs {needed_header:,} bytes, above the "
+                f"{header_limit:,}-byte remote scan limit."
+            )
+        chunk = await read_range(len(prefix), needed_header - 1)
+        if chunk is None or not chunk.data:
+            raise gguf.GGUFError("The GGUF alignment padding could not be read.")
+        prefix.extend(chunk.data)
     return info, bytes(prefix), total
 
 
@@ -883,12 +951,17 @@ async def _fetch_remote_tail(
     total: int,
     prefix: bytes,
     token: str | None,
+    *,
+    budget: RemoteReadBudget | None = None,
 ) -> tuple[bytes, int]:
     tail_len = min(total, TAIL_SCAN_BYTES)
     tail_start = total - tail_len
     if total <= len(prefix):
         return prefix[tail_start:total], tail_start
-    response = await hf_client.fetch_range(model_id, path, tail_start, total - 1, token)
+    if budget is not None:
+        response = await budget.fetch_range(model_id, path, tail_start, total - 1, token)
+    else:
+        response = await hf_client.fetch_range(model_id, path, tail_start, total - 1, token)
     if response is None or len(response.data) != tail_len:
         raise gguf.GGUFError("The end of the GGUF file could not be read from Hugging Face.")
     return response.data, tail_start
@@ -904,6 +977,8 @@ async def _fetch_remote_sample(
     tail: bytes,
     tail_start: int,
     token: str | None,
+    *,
+    budget: RemoteReadBudget | None = None,
 ) -> bytes:
     if length <= 0 or start >= total:
         return b""
@@ -912,7 +987,10 @@ async def _fetch_remote_sample(
         return prefix[start:end]
     if tail and start >= tail_start and end <= tail_start + len(tail):
         return tail[start - tail_start : end - tail_start]
-    response = await hf_client.fetch_range(model_id, path, start, end - 1, token)
+    if budget is not None:
+        response = await budget.fetch_range(model_id, path, start, end - 1, token)
+    else:
+        response = await hf_client.fetch_range(model_id, path, start, end - 1, token)
     if response is None:
         raise gguf.GGUFError("Trailing data sample could not be read from Hugging Face.")
     return response.data[: end - start]
@@ -946,39 +1024,32 @@ async def _prepare_remote_gguf(
     model_id: str,
     entry: dict[str, Any],
     token: str | None,
+    *,
+    budget: RemoteReadBudget | None = None,
 ) -> dict[str, Any]:
     path = str(entry.get("path") or "")
     name = path.rsplit("/", 1)[-1]
     size_hint = _tree_entry_size(entry)
     sha256 = _tree_entry_sha(entry)
     try:
-        info, prefix, total = await _fetch_remote_header(model_id, path, size_hint, token)
-        tail, tail_start = await _fetch_remote_tail(model_id, path, total, prefix, token)
-        trailing_first = b""
-        if total > info.weights_end >= info.data_start:
-            trailing_first = await _fetch_remote_sample(
-                model_id,
-                path,
-                total,
-                info.weights_end,
-                REMOTE_TRAILING_SAMPLE,
-                prefix,
-                tail,
-                tail_start,
-                token,
-            )
+        info, prefix, total = await _fetch_remote_header(
+            model_id,
+            path,
+            size_hint,
+            token,
+            budget=budget,
+            header_limit=REMOTE_SCAN_HEADER_LIMIT,
+        )
+    except RemoteBudgetExceeded as exc:
         return {
-            "ok": True,
+            "ok": False,
+            "budget_exceeded": True,
             "path": path,
             "name": name,
             "entry": entry,
-            "info": info,
-            "prefix": prefix,
-            "file_size": total,
+            "size": size_hint or 0,
             "sha256": sha256,
-            "tail": tail,
-            "tail_start": tail_start,
-            "trailing_first": trailing_first,
+            "error": str(exc),
         }
     except gguf.GGUFError as exc:
         return {
@@ -990,6 +1061,210 @@ async def _prepare_remote_gguf(
             "sha256": sha256,
             "error": str(exc),
         }
+    budget_limited = False
+    tail = b""
+    tail_start = total
+    trailing_first = b""
+    try:
+        tail, tail_start = await _fetch_remote_tail(model_id, path, total, prefix, token, budget=budget)
+        if total > info.weights_end >= info.data_start:
+            trailing_first = await _fetch_remote_sample(
+                model_id,
+                path,
+                total,
+                info.weights_end,
+                REMOTE_TRAILING_SAMPLE,
+                prefix,
+                tail,
+                tail_start,
+                token,
+                budget=budget,
+            )
+    except RemoteBudgetExceeded:
+        budget_limited = True
+        tail = b""
+        tail_start = total
+        trailing_first = b""
+    return {
+        "ok": True,
+        "path": path,
+        "name": name,
+        "entry": entry,
+        "info": info,
+        "prefix": prefix,
+        "file_size": total,
+        "sha256": sha256,
+        "tail": tail,
+        "tail_start": tail_start,
+        "trailing_first": trailing_first,
+        "budget_limited": budget_limited,
+    }
+
+
+def _hub_gguf_templates(hub_info: dict[str, Any]) -> list[dict[str, str]]:
+    gguf_info = hub_info.get("gguf")
+    value = gguf_info.get("chat_template") if isinstance(gguf_info, dict) else None
+    templates: list[dict[str, str]] = []
+
+    def add(name: str, text: Any) -> None:
+        if not isinstance(text, str) or not text.strip():
+            return
+        cleaned_name = name.strip() or "default"
+        if any(item["name"] == cleaned_name for item in templates):
+            return
+        key = (
+            "tokenizer.chat_template"
+            if cleaned_name == "default"
+            else f"tokenizer.chat_template.{cleaned_name}"
+        )
+        templates.append({"key": key, "name": cleaned_name, "text": text})
+
+    if isinstance(value, str):
+        add("default", value)
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            if isinstance(item, str):
+                add("default" if index == 0 else f"template_{index + 1}", item)
+            elif isinstance(item, dict):
+                fallback_name = "default" if index == 0 else f"template_{index + 1}"
+                add(
+                    str(item.get("name") or fallback_name),
+                    item.get("template", item.get("chat_template")),
+                )
+    elif isinstance(value, dict):
+        if isinstance(value.get("template"), str):
+            add(str(value.get("name") or "default"), value.get("template"))
+        else:
+            for name, item in value.items():
+                if isinstance(item, str):
+                    add(str(name), item)
+    return templates
+
+
+def _finalize_skipped_remote_gguf(
+    item: dict[str, Any],
+    hub_info: dict[str, Any],
+    official: dict[str, Any],
+    reason: str,
+) -> dict[str, Any]:
+    raw_templates = _hub_gguf_templates(hub_info)
+    template_results: list[dict[str, Any]] = []
+    all_findings: list[dict[str, Any]] = []
+    for template in raw_templates:
+        result = _template_result(template["key"], template["name"], template["text"])
+        template_results.append(result)
+        for finding in result["findings"]:
+            enriched = dict(finding)
+            enriched["source"] = "template"
+            enriched["file"] = item["path"]
+            enriched["template_key"] = template["key"]
+            enriched["template_name"] = template["name"]
+            all_findings.append(enriched)
+    comparison = compare_templates(raw_templates, official)
+    for result, comp in zip(template_results, comparison.get("comparisons", []), strict=False):
+        result["comparison"] = comp
+    all_findings = _dedupe_findings(all_findings)
+    message = (
+        f"{reason} The embedded template(s) were scanned from Hugging Face GGUF metadata when "
+        "available; the GGUF tensor layout and trailing data were not verified."
+    )
+    incomplete_reasons = [
+        {
+            "category": "remote_header_budget_exceeded",
+            "message": message,
+        }
+    ]
+    if any(finding.get("severity") == "critical" for finding in all_findings):
+        verdict = "MALICIOUS"
+    elif any(finding.get("severity") in {"high", "medium"} for finding in all_findings):
+        verdict = "SUSPICIOUS"
+    else:
+        verdict = "INCOMPLETE"
+    hub_gguf = hub_info.get("gguf") if isinstance(hub_info.get("gguf"), dict) else {}
+    layout = {
+        "remote": True,
+        "remote_weights_scanned": False,
+        "header_scanned": False,
+        "version": None,
+        "alignment": None,
+        "header_end": None,
+        "metadata_end": None,
+        "tensor_info_end": None,
+        "data_start": None,
+        "weights_end": None,
+        "weight_bytes": None,
+        "file_size": int(item.get("size") or 0),
+        "trailing_bytes": None,
+        "alignment_padding": {
+            "start": None,
+            "end": None,
+            "length": None,
+            "scanned_bytes": 0,
+            "nonzero_bytes": None,
+            "sha256": None,
+            "preview": "",
+            "signatures": [],
+            "scanned": False,
+        },
+        "inter_tensor_gaps": {
+            "count": None,
+            "total_bytes": None,
+            "nonzero_bytes": None,
+            "gaps": [],
+            "scanned": False,
+            "signatures": [],
+        },
+        "trailing_data": {
+            "present": None,
+            "start": None,
+            "length": None,
+            "complete": False,
+            "sampled": False,
+            "scanned_bytes": 0,
+            "nonzero_bytes": None,
+            "sha256": None,
+            "preview": "",
+            "signatures": [],
+        },
+        "issues": [],
+        "incomplete_reasons": incomplete_reasons,
+    }
+    gguf_summary = {
+        "version": None,
+        "tensor_count": None,
+        "metadata_count": None,
+        "alignment": None,
+        "architecture": hub_gguf.get("architecture") if isinstance(hub_gguf, dict) else None,
+        "name": None,
+        "author": None,
+        "organization": None,
+        "license": None,
+        "base_models": [],
+        "quant_types": [],
+        "complete": False,
+        "duplicate_keys": {},
+        "unknown_quant_types": [],
+        "parse_notes": [message],
+    }
+    return {
+        "path": item["path"],
+        "name": item["name"],
+        "format": "gguf",
+        "size": int(item.get("size") or 0),
+        "sha256": item.get("sha256"),
+        "remote": True,
+        "verdict": verdict,
+        "risk_score": risk_from_findings(all_findings) if all_findings else 0,
+        "finding_count": len(all_findings),
+        "findings": all_findings,
+        "templates": template_results,
+        "comparison": comparison,
+        "layout": layout,
+        "gguf": gguf_summary,
+        "incomplete_reasons": incomplete_reasons,
+        "notes": [message],
+        "error": None,
+    }
 
 
 def _remote_model_metadata(info: dict[str, Any], model_id: str) -> dict[str, Any]:
@@ -1048,9 +1323,21 @@ async def scan_huggingface_model(
     if not gguf_entries and not modelfile_entries:
         raise DeriskError(f"No GGUF files or Modelfile were found in '{model_id}'.")
 
+    budget = RemoteReadBudget(REMOTE_SCAN_BYTE_BUDGET, REMOTE_SCAN_DEADLINE_SECONDS)
     prepared: list[dict[str, Any]] = []
-    for entry in gguf_entries:
-        prepared.append(await _prepare_remote_gguf(model_id, entry, token))
+    if gguf_entries:
+        # The first file gets the full byte/time budget. Remaining files run concurrently with
+        # whatever budget is left, so a huge vocabulary cannot make one request run for minutes.
+        prepared.append(await _prepare_remote_gguf(model_id, gguf_entries[0], token, budget=budget))
+        remaining_entries = gguf_entries[1:]
+        if remaining_entries:
+            semaphore = asyncio.Semaphore(4)
+
+            async def prepare_remaining(entry: dict[str, Any]) -> dict[str, Any]:
+                async with semaphore:
+                    return await _prepare_remote_gguf(model_id, entry, token, budget=budget)
+
+            prepared.extend(await asyncio.gather(*(prepare_remaining(entry) for entry in remaining_entries)))
 
     base_candidates: list[str] = _base_models_from_hub_info(info, model_id)
     for item in prepared:
@@ -1066,7 +1353,19 @@ async def scan_huggingface_model(
     )
 
     files: list[dict[str, Any]] = []
+    skipped_headers = 0
     for item in prepared:
+        if item.get("budget_exceeded"):
+            skipped_headers += 1
+            files.append(
+                _finalize_skipped_remote_gguf(
+                    item,
+                    info,
+                    official,
+                    str(item.get("error") or "The remote metadata read budget was exhausted."),
+                )
+            )
+            continue
         if not item.get("ok"):
             files.append(
                 _error_file_result(
@@ -1086,6 +1385,14 @@ async def scan_huggingface_model(
             trailing_first=item["trailing_first"],
             tail_start=item["tail_start"],
         )
+        if item.get("budget_limited"):
+            layout.setdefault("incomplete_reasons", []).append(
+                {
+                    "category": "remote_tail_budget_exceeded",
+                    "message": "The end-of-file sample could not be read within the remote scan budget; "
+                    "trailing data was not fully verified.",
+                }
+            )
         files.append(
             _finalize_gguf_file(
                 source_path=item["path"],
@@ -1127,6 +1434,12 @@ async def scan_huggingface_model(
     if skipped_modelfiles:
         notes.append(
             f"{skipped_modelfiles} further Modelfile(s) were not scanned (limit {MAX_REMOTE_MODELFILES})."
+        )
+    if skipped_headers:
+        notes.append(
+            f"{skipped_headers} GGUF file(s) exceeded the bounded remote metadata read budget; their "
+            "templates were scanned from Hugging Face GGUF metadata when available and their tensor "
+            "layout/trailing data were not verified."
         )
     if any(file_result.get("remote") for file_result in files):
         notes.append(

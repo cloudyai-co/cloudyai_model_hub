@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cloudyai-model-hub"
-version = "0.3.0"
+version = "0.3.1"
 description = "Generate CycloneDX AI Bills of Materials (AIBOMs) and PDF reports for Hugging Face models, estimate capacity, and DE-risk GGUF files and chat templates."
 readme = "README.md"
 license = "Apache-2.0"

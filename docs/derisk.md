@@ -111,10 +111,13 @@ finding.
 Scanning a Hugging Face repository never downloads model weights:
 
 1. Fetch model metadata and the file tree normally.
-2. For each GGUF file, request `Range: bytes=0-...` in progressive steps: an initial 256 KiB, growing
-   as needed (doubling or just enough to cover the parser's reported missing bytes), capped at 32 MiB.
-   If the header is incomplete, continue until the tensor directory is parsed and alignment padding is
-   covered.
+2. For each GGUF file, request `Range: bytes=0-...` in progressive steps: an initial 256 KiB, then
+   larger steps capped at 6 MiB for one file header. A whole remote scan shares an 8 MiB / 20-second
+   metadata budget. If the header is incomplete, continue until the tensor directory is parsed and
+   alignment padding is covered. When a file exceeds the budget (large tokenizer vocabularies can make
+   a real GGUF header 10 MB or more), stop reading it, scan the Hub `gguf.chat_template` metadata when
+   present, and report its tensor layout/trailing data as unverified (`INCOMPLETE` unless template
+   findings raise the verdict). Clean-copy reads still allow up to 32 MiB.
 3. Read a 64 KiB tail sample and, when trailing data exists, up to 4 KiB starting at `weights_end`.
 4. Treat inter-tensor gaps and weights as unread; report `INCOMPLETE` when no critical/high/medium
    finding exists.

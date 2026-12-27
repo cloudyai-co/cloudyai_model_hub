@@ -414,6 +414,18 @@ function modelfileFacts(file) {
 function layoutBlock(file) {
   const layout = file.layout;
   if (!layout) return null;
+  if (layout.header_scanned === false) {
+    return h(
+      "div",
+      { class: "derisk-layout" },
+      subTitle("Padding and trailing data"),
+      factList([
+        { label: "GGUF header", value: "not parsed", note: "The metadata is larger than the bounded remote read budget." },
+        { label: "Template source", value: "Hugging Face GGUF metadata", note: "Tensor layout and trailing data were not verified." },
+        { label: "Verdict", value: file.verdict || "INCOMPLETE", note: "Remote scans never download weights." },
+      ]),
+    );
+  }
   const alignment = layout.alignment_padding || {};
   const gaps = layout.inter_tensor_gaps || {};
   const trailing = layout.trailing_data || {};

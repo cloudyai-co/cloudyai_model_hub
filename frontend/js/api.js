@@ -4,7 +4,7 @@
  * TIMEOUT_MS.
  */
 
-export const TIMEOUT_MS = 60_000;
+export const TIMEOUT_MS = 120_000;
 
 export class ApiError extends Error {
   constructor(message, status = 0) {

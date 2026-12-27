@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file. The format foll
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-27
+
+### Fixed
+
+- **DE-risk remote scans no longer hit the client timeout on large GGUF repositories.** Real repositories can have 40+ GGUF files whose tokenizer vocabularies make each header 10 MB or more (`unsloth/Qwen4-35B-A3B-GGUF` has ~11 MB headers per file); scanning 8 such headers sequentially took minutes. Remote scans now share an 8 MiB / 20-second metadata byte/time budget, cap one file header at 6 MiB, fetch remaining files concurrently with the leftover budget, and fall back to the Hub's `gguf.chat_template` metadata when a header exceeds the budget (marking layout/trailing data unverified and `INCOMPLETE` unless template findings raise the verdict). The official tokenizer template lookups now fetch the three possible files in parallel. The frontend request timeout was raised from 60 to 120 seconds as a safety margin.
+- Fixed the DE-risk layout display and PDF section for files whose header was skipped, and added tests for byte-budget fallback with clean and malicious Hub templates.
+
 ## [0.3.0] - 2026-12-24
 
 ### Added

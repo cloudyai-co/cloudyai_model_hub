@@ -679,6 +679,25 @@ def _layout_section(scan: dict[str, Any], styles: dict[str, Any]) -> list[Any]:
     flow: list[Any] = []
     for item in files:
         layout = item.get("layout") or {}
+        if layout.get("header_scanned") is False:
+            flow.append(
+                _paragraph(
+                    _markup(f"{item.get('name')} ? GGUF header not parsed", "CloudySans-Medium"),
+                    styles["body_strong"],
+                )
+            )
+            flow.append(
+                _paragraph(
+                    _markup(
+                        "The file metadata exceeded the bounded remote metadata budget. Its template was "
+                        "scanned from Hugging Face GGUF metadata when available; tensor layout and trailing "
+                        "data were not verified. The result is INCOMPLETE unless template findings raise it."
+                    ),
+                    styles["small"],
+                )
+            )
+            flow.append(Spacer(1, 8))
+            continue
         alignment = layout.get("alignment_padding") or {}
         gaps = layout.get("inter_tensor_gaps") or {}
         trailing = layout.get("trailing_data") or {}
