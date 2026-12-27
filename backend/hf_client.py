@@ -450,7 +450,11 @@ async def fetch_tokenizer_templates(model_id: str, token: str | None = None) -> 
         return cached
     templates: list[dict[str, Any]] = []
     files: list[str] = []
-    config_text = await _fetch_raw_text(model_id, "tokenizer_config.json", token, MAX_TOKENIZER_CONFIG_CHARS)
+    config_text, json_text, jinja_text = await asyncio.gather(
+        _fetch_raw_text(model_id, "tokenizer_config.json", token, MAX_TOKENIZER_CONFIG_CHARS),
+        _fetch_raw_text(model_id, "chat_template.json", token, MAX_TOKENIZER_CONFIG_CHARS),
+        _fetch_raw_text(model_id, "chat_template.jinja", token, MAX_CHAT_TEMPLATE_CHARS),
+    )
     if config_text:
         files.append("tokenizer_config.json")
         try:
@@ -461,7 +465,6 @@ async def fetch_tokenizer_templates(model_id: str, token: str | None = None) -> 
             for item in _extract_chat_templates(config.get("chat_template"), "tokenizer_config.json"):
                 if not any(existing["name"] == item["name"] for existing in templates):
                     templates.append(item)
-    json_text = await _fetch_raw_text(model_id, "chat_template.json", token, MAX_TOKENIZER_CONFIG_CHARS)
     if json_text:
         files.append("chat_template.json")
         try:
@@ -473,7 +476,6 @@ async def fetch_tokenizer_templates(model_id: str, token: str | None = None) -> 
             for item in _extract_chat_templates(value, "chat_template.json"):
                 if not any(existing["name"] == item["name"] for existing in templates):
                     templates.append(item)
-    jinja_text = await _fetch_raw_text(model_id, "chat_template.jinja", token, MAX_CHAT_TEMPLATE_CHARS)
     if jinja_text and jinja_text.strip():
         files.append("chat_template.jinja")
         if not any(existing["name"] == "default" for existing in templates):

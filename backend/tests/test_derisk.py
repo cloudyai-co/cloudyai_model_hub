@@ -391,6 +391,55 @@ class TestHuggingFaceScan:
         assert comparison["identical"] is True
         assert comparison["comparisons"][0]["diff"]["equal"] is True
 
+    def test_remote_header_budget_falls_back_to_hub_gguf_template(
+        self, tmp_path: Path, install_hub: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fixture = build_gguf(
+            metadata=[("general.architecture", "llama"), ("tokenizer.chat_template", clean_template())],
+            tensors=default_tensors(),
+        )
+        _make_hub_fixture(
+            tmp_path,
+            "big-org/big-gguf",
+            {"model.gguf": fixture.data},
+            info_extra={"gguf": {"chat_template": malicious_template(), "architecture": "llama"}},
+        )
+        install_hub(fixtures_dir=tmp_path)
+        monkeypatch.setattr("backend.derisk.REMOTE_SCAN_HEADER_LIMIT", 64)
+        scan = run(scan_huggingface_model("big-org/big-gguf"))
+        assert scan["verdict"] == "MALICIOUS"
+        file_result = scan["files"][0]
+        assert file_result["layout"]["header_scanned"] is False
+        assert file_result["templates"][0]["verdict"] == "MALICIOUS"
+        assert any(
+            reason["category"] == "remote_header_budget_exceeded"
+            for reason in file_result["incomplete_reasons"]
+        )
+        assert scan["record"]["malicious_templates"]
+        assert any("bounded remote metadata read budget" in note for note in scan["notes"])
+
+    def test_remote_header_budget_fallback_with_clean_template_is_incomplete(
+        self, tmp_path: Path, install_hub: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fixture = build_gguf(
+            metadata=[("general.architecture", "llama"), ("tokenizer.chat_template", clean_template())],
+            tensors=default_tensors(),
+        )
+        _make_hub_fixture(
+            tmp_path,
+            "big-org/clean-big-gguf",
+            {"model.gguf": fixture.data},
+            info_extra={"gguf": {"chat_template": clean_template(), "architecture": "llama"}},
+        )
+        install_hub(fixtures_dir=tmp_path)
+        monkeypatch.setattr("backend.derisk.REMOTE_SCAN_HEADER_LIMIT", 64)
+        scan = run(scan_huggingface_model("big-org/clean-big-gguf"))
+        assert scan["verdict"] == "INCOMPLETE"
+        file_result = scan["files"][0]
+        assert file_result["verdict"] == "INCOMPLETE"
+        assert file_result["templates"][0]["verdict"] == "CLEAN"
+        assert scan["records"] == []
+
     def test_remote_model_without_gguf_or_modelfile_is_an_error(self, hub: Any) -> None:
         with pytest.raises(DeriskError, match="No GGUF files or Modelfile"):
             run(scan_huggingface_model("acme-labs/nimbus-7b-instruct"))

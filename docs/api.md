@@ -20,7 +20,7 @@ The API lives under `/api`. Every endpoint is read-only. Most return JSON; the P
 Liveness check and version.
 
 ```json
-{ "status": "ok", "version": "0.3.0" }
+{ "status": "ok", "version": "0.3.1" }
 ```
 
 ### `GET /api/dtypes`
@@ -221,7 +221,7 @@ Response (abbreviated):
 - Official templates are read from `tokenizer_config.json`, `chat_template.json` and `chat_template.jinja`, preferring the base model discovered from GGUF `general.base_model.*` metadata, Hub `cardData` and `base_model:*` tags, then falling back to the repository itself.
 - Diffs include structured `lines` (`added`, `removed`, `context`, `hunk`) with control and invisible Unicode escaped, plus a unified diff string.
 - `record` always describes the scan; `records` contains the record only when the verdict is `MALICIOUS` or `SUSPICIOUS`.
-- Limits: up to 8 GGUF files and 4 Modelfiles per repository; header reads start at 256 KiB and are bounded at 32 MiB; tail samples are 64 KiB and trailing probes 4 KiB.
+- Limits: up to 8 GGUF files and 4 Modelfiles per repository. Each remote scan shares an 8 MiB / 20-second metadata read budget and caps one file header at 6 MiB, with an initial 256 KiB read; tail samples are 64 KiB and trailing probes 4 KiB. When the header budget is exceeded, DE-risk scans the template from Hugging Face `gguf.chat_template` metadata when available, marks tensor layout/trailing data unverified and reports `INCOMPLETE` (or `MALICIOUS`/`SUSPICIOUS` if template findings require it). Clean-copy reads allow up to 32 MiB.
 
 ### `GET /api/derisk/scan/local`
 
