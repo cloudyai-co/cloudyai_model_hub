@@ -29,13 +29,17 @@ from .derisk_layout import (
     safe_preview,
 )
 from .modelfile import is_modelfile_name, looks_like_modelfile, scan_modelfile
+from .repo_scan import analyze_repository
 from .template_scan import analyze_template, risk_from_findings
 
 REMOTE_HEADER_CHUNK = 256 * 1024
 REMOTE_HEADER_MAX = 32 * 1024 * 1024
-REMOTE_SCAN_HEADER_LIMIT = 6 * 1024 * 1024
-REMOTE_SCAN_BYTE_BUDGET = 8 * 1024 * 1024
-REMOTE_SCAN_DEADLINE_SECONDS = 20.0
+REMOTE_SCAN_HEADER_LIMIT = 24 * 1024 * 1024
+REMOTE_SCAN_BYTE_BUDGET = 32 * 1024 * 1024
+REMOTE_SCAN_DEADLINE_SECONDS = 100.0
+REMOTE_REUSE_PROBE = 64 * 1024
+REMOTE_REUSE_MIN_BULK = 128 * 1024
+REMOTE_REUSE_MAX_NONBULK = 512 * 1024
 REMOTE_TRAILING_SAMPLE = 4096
 REMOTE_COPY_CHUNK = 8 * 1024 * 1024
 MAX_REMOTE_GGUF_FILES = 8
@@ -54,6 +58,21 @@ _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 class DeriskError(ValueError):
     """Input or file problem that should be shown to the caller."""
+
+
+@dataclass
+class HeaderReuseTemplate:
+    """Bulk tokenizer arrays from one GGUF file reused as a sparse layout template for siblings."""
+
+    header: bytes
+    data_start: int
+    metadata_end: int
+    tensor_info_end: int
+    non_bulk_segments: list[tuple[int, int]]
+    source_name: str
+    bulk_key: str | None = None
+    bulk_start: int | None = None
+    bulk_end: int | None = None
 
 
 class RemoteBudgetExceeded(gguf.GGUFError):
@@ -690,10 +709,16 @@ def _summarize(files: list[dict[str, Any]]) -> dict[str, Any]:
         for template in file_result.get("templates") or []
         if template.get("verdict") == "SUSPICIOUS"
     )
+    formats = [str(item.get("format") or "") for item in files]
     return {
         "file_count": len(files),
-        "gguf_count": sum(1 for item in files if item.get("format") == "gguf"),
-        "modelfile_count": sum(1 for item in files if item.get("format") == "modelfile"),
+        "gguf_count": formats.count("gguf"),
+        "modelfile_count": formats.count("modelfile"),
+        "safetensors_count": formats.count("safetensors"),
+        "pickle_count": sum(1 for fmt in formats if fmt in {"pickle", "pickle_disguised", "torch_zip"}),
+        "metadata_count": formats.count("metadata"),
+        "history_count": formats.count("history"),
+        "text_file_count": sum(1 for fmt in formats if fmt in {"text", "config", "script", "space_script"}),
         "error_count": sum(1 for item in files if item.get("verdict") == "ERROR"),
         "incomplete_count": sum(1 for item in files if item.get("verdict") == "INCOMPLETE"),
         "template_count": template_count,
@@ -714,6 +739,7 @@ def _assemble_scan(
     metadata: dict[str, Any],
     files: list[dict[str, Any]],
     notes: list[str] | None = None,
+    indicators: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     verdict = _aggregate_verdict(files)
     all_findings = _dedupe_findings(
@@ -724,6 +750,15 @@ def _assemble_scan(
         ]
     )
     risk_score = risk_from_findings(all_findings) if all_findings else 0
+    unique_indicators: list[dict[str, str]] = []
+    seen_indicators: set[tuple[str, str]] = set()
+    for indicator in indicators or []:
+        key = (str(indicator.get("type", "")), str(indicator.get("value", "")).lower())
+        if not key[1] or key in seen_indicators:
+            continue
+        seen_indicators.add(key)
+        unique_indicators.append(indicator)
+    unique_indicators.sort(key=lambda item: (item.get("type", ""), item.get("value", "").lower()))
     record = _build_record(
         metadata={**metadata, "model_id": model_id},
         files=files,
@@ -731,9 +766,12 @@ def _assemble_scan(
         kind=kind,
         target=target,
     )
+    record["indicators"] = unique_indicators
     comparisons = [
         {"file": item.get("name"), **item["comparison"]} for item in files if item.get("comparison")
     ]
+    summary = _summarize(files)
+    summary["indicator_count"] = len(unique_indicators)
     return {
         "kind": kind,
         "target": target,
@@ -742,11 +780,12 @@ def _assemble_scan(
         "verdict": verdict,
         "risk_score": risk_score,
         "metadata": metadata,
-        "summary": _summarize(files),
+        "summary": summary,
         "files": files,
         "comparison": comparisons[0] if comparisons else None,
         "comparisons": comparisons,
         "findings": all_findings,
+        "indicators": unique_indicators,
         "record": record,
         "records": [record] if record["flagged"] else [],
         "notes": list(notes or []),
@@ -867,6 +906,210 @@ async def scan_local_file(
     raise DeriskError("The file is neither a GGUF file nor an Ollama Modelfile.")
 
 
+def _build_reuse_template(
+    info: gguf.GGUFInfo,
+    prefix: bytes,
+    source_name: str,
+) -> HeaderReuseTemplate | None:
+    """Remember bulk tokenizer arrays so sibling quantizations need only tiny range reads."""
+    if len(prefix) < info.data_start:
+        return None
+    header = bytes(prefix[: info.data_start])
+    bulk: list[tuple[int, int]] = []
+    for entry in info.kv_entries:
+        if (
+            entry.key.startswith("tokenizer.ggml.")
+            and entry.value_type == 9
+            and entry.end <= len(header)
+            and entry.end - entry.start >= REMOTE_REUSE_MIN_BULK
+        ):
+            bulk.append((entry.start, entry.end))
+    if not bulk:
+        return None
+    bulk.sort()
+    merged: list[tuple[int, int]] = []
+    for start, end in bulk:
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    segments: list[tuple[int, int]] = []
+    saved = 0
+    position = 0
+    for start, end in merged:
+        if start > position:
+            segments.append((position, start))
+        saved += end - start
+        position = max(position, end)
+    if position < len(header):
+        segments.append((position, len(header)))
+    nonbulk_total = sum(end - start for start, end in segments)
+    if saved < REMOTE_REUSE_MIN_BULK or nonbulk_total > REMOTE_REUSE_MAX_NONBULK:
+        return None
+    bulk_key = None
+    bulk_start = None
+    bulk_end = None
+    if len(merged) == 1:
+        bulk_start, bulk_end = merged[0]
+        for entry in info.kv_entries:
+            if entry.start == bulk_start and entry.key.startswith("tokenizer.ggml."):
+                bulk_key = entry.key
+                break
+    return HeaderReuseTemplate(
+        header=header,
+        data_start=info.data_start,
+        metadata_end=info.metadata_end,
+        tensor_info_end=info.tensor_info_end,
+        non_bulk_segments=segments,
+        source_name=source_name,
+        bulk_key=bulk_key,
+        bulk_start=bulk_start,
+        bulk_end=bulk_end,
+    )
+
+
+def _note_reuse(info: gguf.GGUFInfo, template: HeaderReuseTemplate, source_name: str, shifted: bool) -> None:
+    how = "with the same offsets" if not shifted else "after mapping their shifted offset"
+    info.parse_notes = [
+        *info.parse_notes,
+        f"Bulk tokenizer arrays were reused from {template.source_name} {how}; every other metadata "
+        f"byte and the tensor directory were read from {source_name}.",
+    ]
+
+
+async def _try_reuse_exact(
+    template: HeaderReuseTemplate,
+    read_range: Any,
+    total: int,
+    probe: bytes,
+    source_name: str,
+) -> tuple[gguf.GGUFInfo, bytes, int] | None:
+    if total < template.data_start:
+        return None
+    synthetic = bytearray(template.header)
+    for start, end in template.non_bulk_segments:
+        length = end - start
+        if end <= len(probe):
+            chunk = probe[start:end]
+        else:
+            if start < len(probe):
+                head = probe[start : min(end, len(probe))]
+                fetch_start = len(probe)
+            else:
+                head = b""
+                fetch_start = start
+            response = await read_range(fetch_start, end - 1)
+            if response is None or len(response.data) != end - fetch_start:
+                return None
+            chunk = head + response.data
+        if len(chunk) != length:
+            return None
+        synthetic[start:end] = chunk
+    try:
+        info = gguf.parse_gguf_bytes(bytes(synthetic), file_size=total, allow_partial=True)
+    except (gguf.GGUFError, gguf.GGUFTruncatedError):
+        return None
+    if (
+        info.metadata_end != template.metadata_end
+        or info.tensor_info_end != template.tensor_info_end
+        or info.data_start != template.data_start
+    ):
+        return None
+    _note_reuse(info, template, source_name, shifted=False)
+    return info, bytes(synthetic), total
+
+
+async def _try_reuse_shifted(
+    template: HeaderReuseTemplate,
+    read_range: Any,
+    total: int,
+    probe: bytes,
+    source_name: str,
+) -> tuple[gguf.GGUFInfo, bytes, int] | None:
+    if (
+        template.bulk_key is None
+        or template.bulk_start is None
+        or template.bulk_end is None
+        or template.bulk_key.encode("utf-8") not in probe[: min(len(probe), template.bulk_start + 4096)]
+    ):
+        return None
+    target_start = gguf.find_metadata_entry_start(probe, template.bulk_key)
+    if target_start is None or target_start == template.bulk_start:
+        return None
+    bulk_len = template.bulk_end - template.bulk_start
+    suffix_start = target_start + bulk_len
+    if suffix_start >= total:
+        return None
+    tail_len = template.data_start - template.bulk_end
+    fetch_len = min(total - suffix_start, max(tail_len + 128 * 1024, 64 * 1024))
+    suffix = await read_range(suffix_start, suffix_start + fetch_len - 1)
+    if suffix is None or len(suffix.data) != fetch_len:
+        return None
+    synthetic = bytearray(probe[:target_start])
+    synthetic.extend(template.header[template.bulk_start : template.bulk_end])
+    synthetic.extend(suffix.data)
+    try:
+        info = gguf.parse_gguf_bytes(bytes(synthetic), file_size=total, allow_partial=True)
+    except (gguf.GGUFError, gguf.GGUFTruncatedError):
+        return None
+    if (
+        info.metadata_end < suffix_start
+        or info.metadata_end > len(synthetic)
+        or info.tensor_info_end > len(synthetic)
+        or info.data_start > total
+    ):
+        return None
+    needed_header = min(info.data_start, total)
+    if len(synthetic) < needed_header:
+        extra = await read_range(len(synthetic), needed_header - 1)
+        if extra is None or len(extra.data) != needed_header - len(synthetic):
+            return None
+        synthetic.extend(extra.data)
+    if len(synthetic) < info.data_start:
+        return None
+    _note_reuse(info, template, source_name, shifted=True)
+    return info, bytes(synthetic[: info.data_start]), total
+
+
+async def _try_reuse_header(
+    template: HeaderReuseTemplate,
+    read_range: Any,
+    total: int,
+    probe: bytes,
+    source_name: str,
+) -> tuple[gguf.GGUFInfo, bytes, int] | None:
+    result = await _try_reuse_exact(template, read_range, total, probe, source_name)
+    if result is not None:
+        return result
+    return await _try_reuse_shifted(template, read_range, total, probe, source_name)
+
+
+async def _read_range_bytes(read_range: Any, start: int, end: int) -> bytes:
+    """Fetch an inclusive range, splitting multi-megabyte header reads across parallel requests."""
+    length = end - start + 1
+    if length <= 0:
+        return b""
+    if length < 1024 * 1024:
+        response = await read_range(start, end)
+        if response is None or len(response.data) != length:
+            raise gguf.GGUFError("The GGUF header could not be read from Hugging Face.")
+        return response.data
+    pieces = max(2, min(4, (length + 1024 * 1024 - 1) // (1024 * 1024)))
+    span = (length + pieces - 1) // pieces
+
+    async def read_piece(piece_start: int, piece_end: int) -> bytes:
+        response = await read_range(piece_start, piece_end)
+        if response is None or len(response.data) != piece_end - piece_start + 1:
+            raise gguf.GGUFError("The GGUF header could not be read from Hugging Face.")
+        return response.data
+
+    starts = [start + index * span for index in range(pieces) if start + index * span <= end]
+    parts = await asyncio.gather(
+        *(read_piece(piece_start, min(end, piece_start + span - 1)) for piece_start in starts)
+    )
+    return b"".join(parts)
+
+
 async def _fetch_remote_header(
     model_id: str,
     path: str,
@@ -875,17 +1118,15 @@ async def _fetch_remote_header(
     *,
     budget: RemoteReadBudget | None = None,
     header_limit: int = REMOTE_HEADER_MAX,
+    reuse: HeaderReuseTemplate | None = None,
 ) -> tuple[gguf.GGUFInfo, bytes, int]:
     async def read_range(start: int, end: int) -> hf_client.RangeResult | None:
         if budget is not None:
             return await budget.fetch_range(model_id, path, start, end, token)
         return await hf_client.fetch_range(model_id, path, start, end, token)
 
-    first_len = (
-        min(size_hint, REMOTE_HEADER_CHUNK, header_limit)
-        if size_hint
-        else min(REMOTE_HEADER_CHUNK, header_limit)
-    )
+    probe_size = REMOTE_REUSE_PROBE if reuse is not None else REMOTE_HEADER_CHUNK
+    first_len = min(size_hint, probe_size, header_limit) if size_hint else min(probe_size, header_limit)
     if first_len <= 0:
         raise gguf.GGUFError("The GGUF file is empty.")
     response = await read_range(0, first_len - 1)
@@ -901,11 +1142,17 @@ async def _fetch_remote_header(
     if total <= 0:
         raise gguf.GGUFError("The GGUF file is empty.")
     info: gguf.GGUFInfo | None = None
+    reuse_tried = False
     for _ in range(24):
         try:
             info = gguf.parse_gguf_bytes(bytes(prefix), file_size=total, allow_partial=True)
             break
         except gguf.GGUFTruncatedError as exc:
+            if reuse is not None and not reuse_tried:
+                reuse_tried = True
+                reused = await _try_reuse_header(reuse, read_range, total, bytes(prefix), path)
+                if reused is not None:
+                    return reused
             if len(prefix) >= total:
                 raise gguf.GGUFError("The GGUF header is truncated at the end of the file.") from exc
             if exc.needed > header_limit:
@@ -923,12 +1170,8 @@ async def _fetch_remote_header(
                 raise RemoteBudgetExceeded(
                     f"The GGUF metadata exceeds the {header_limit:,}-byte remote scan limit."
                 ) from exc
-            chunk = await read_range(len(prefix), target - 1)
-            if chunk is None or not chunk.data:
-                raise gguf.GGUFError("The GGUF header could not be read from Hugging Face.") from exc
-            prefix.extend(chunk.data)
-            if chunk.total is not None:
-                total = chunk.total
+            chunk_data = await _read_range_bytes(read_range, len(prefix), target - 1)
+            prefix.extend(chunk_data)
     if info is None:
         raise gguf.GGUFError("The GGUF header could not be parsed within the bounded read.")
     needed_header = min(info.data_start, total)
@@ -938,10 +1181,7 @@ async def _fetch_remote_header(
                 f"The GGUF header needs {needed_header:,} bytes, above the "
                 f"{header_limit:,}-byte remote scan limit."
             )
-        chunk = await read_range(len(prefix), needed_header - 1)
-        if chunk is None or not chunk.data:
-            raise gguf.GGUFError("The GGUF alignment padding could not be read.")
-        prefix.extend(chunk.data)
+        prefix.extend(await _read_range_bytes(read_range, len(prefix), needed_header - 1))
     return info, bytes(prefix), total
 
 
@@ -1026,6 +1266,8 @@ async def _prepare_remote_gguf(
     token: str | None,
     *,
     budget: RemoteReadBudget | None = None,
+    reuse: HeaderReuseTemplate | None = None,
+    build_reuse: bool = False,
 ) -> dict[str, Any]:
     path = str(entry.get("path") or "")
     name = path.rsplit("/", 1)[-1]
@@ -1039,6 +1281,7 @@ async def _prepare_remote_gguf(
             token,
             budget=budget,
             header_limit=REMOTE_SCAN_HEADER_LIMIT,
+            reuse=reuse,
         )
     except RemoteBudgetExceeded as exc:
         return {
@@ -1085,13 +1328,19 @@ async def _prepare_remote_gguf(
         tail = b""
         tail_start = total
         trailing_first = b""
+    reuse_template = _build_reuse_template(info, prefix, name) if build_reuse else None
+    padding_start = info.tensor_info_end
+    padding_end = min(info.data_start, len(prefix))
+    padding_bytes = prefix[padding_start:padding_end] if padding_end > padding_start else b""
     return {
         "ok": True,
         "path": path,
         "name": name,
         "entry": entry,
         "info": info,
-        "prefix": prefix,
+        "padding_bytes": padding_bytes,
+        "prefix_length": len(prefix),
+        "reuse_template": reuse_template,
         "file_size": total,
         "sha256": sha256,
         "tail": tail,
@@ -1299,7 +1548,7 @@ async def scan_huggingface_model(
     base_model: str | None = None,
     token: str | None = None,
 ) -> dict[str, Any]:
-    """Scan every GGUF file (and Modelfile) in a Hugging Face repository using bounded reads."""
+    """Scan GGUF files, Modelfiles, model artifacts, metadata, history and linked Spaces."""
     model_id = hf_client.normalize_model_id(model)
     info = await hf_client.fetch_model_info(model_id, token)
     tree = await hf_client.fetch_file_tree(model_id, token)
@@ -1320,22 +1569,38 @@ async def scan_huggingface_model(
     skipped_modelfiles = max(0, len(modelfile_entries) - MAX_REMOTE_MODELFILES)
     gguf_entries = gguf_entries[:MAX_REMOTE_GGUF_FILES]
     modelfile_entries = modelfile_entries[:MAX_REMOTE_MODELFILES]
-    if not gguf_entries and not modelfile_entries:
-        raise DeriskError(f"No GGUF files or Modelfile were found in '{model_id}'.")
-
+    repo_task = asyncio.create_task(analyze_repository(model_id, info, entries, token))
     budget = RemoteReadBudget(REMOTE_SCAN_BYTE_BUDGET, REMOTE_SCAN_DEADLINE_SECONDS)
     prepared: list[dict[str, Any]] = []
     if gguf_entries:
-        # The first file gets the full byte/time budget. Remaining files run concurrently with
-        # whatever budget is left, so a huge vocabulary cannot make one request run for minutes.
-        prepared.append(await _prepare_remote_gguf(model_id, gguf_entries[0], token, budget=budget))
+        # Parse the first file fully. Its bulk tokenizer arrays become a sparse reuse template so
+        # sibling quantizations only need their changed metadata/tensor-directory bytes read.
+        first = await _prepare_remote_gguf(
+            model_id,
+            gguf_entries[0],
+            token,
+            budget=budget,
+            build_reuse=True,
+        )
+        reuse_template: HeaderReuseTemplate | None = None
+        if first.get("ok"):
+            reuse_template = first.pop("reuse_template", None)
+        else:
+            first.pop("reuse_template", None)
+        prepared.append(first)
         remaining_entries = gguf_entries[1:]
         if remaining_entries:
             semaphore = asyncio.Semaphore(4)
 
             async def prepare_remaining(entry: dict[str, Any]) -> dict[str, Any]:
                 async with semaphore:
-                    return await _prepare_remote_gguf(model_id, entry, token, budget=budget)
+                    return await _prepare_remote_gguf(
+                        model_id,
+                        entry,
+                        token,
+                        budget=budget,
+                        reuse=reuse_template,
+                    )
 
             prepared.extend(await asyncio.gather(*(prepare_remaining(entry) for entry in remaining_entries)))
 
@@ -1345,12 +1610,23 @@ async def scan_huggingface_model(
             for candidate in _base_models_from_gguf(item["info"].metadata):
                 if candidate not in base_candidates and candidate != model_id:
                     base_candidates.append(candidate)
-    official = await resolve_official(
-        repository=model_id,
-        base_candidates=base_candidates,
-        override_base=base_model,
-        token=token,
-    )
+    if gguf_entries:
+        official = await resolve_official(
+            repository=model_id,
+            base_candidates=base_candidates,
+            override_base=base_model,
+            token=token,
+        )
+    else:
+        official = {
+            "model_id": None,
+            "role": "unavailable",
+            "repository": model_id,
+            "templates": [],
+            "files": [],
+            "found": False,
+            "queried": [],
+        }
 
     files: list[dict[str, Any]] = []
     skipped_headers = 0
@@ -1380,7 +1656,8 @@ async def scan_huggingface_model(
         info_gguf: gguf.GGUFInfo = item["info"]
         layout = analyze_remote_layout(
             info_gguf,
-            prefix=item["prefix"],
+            padding_bytes=item.get("padding_bytes", b""),
+            prefix_length=item.get("prefix_length", 0),
             tail=item["tail"],
             trailing_first=item["trailing_first"],
             tail_start=item["tail_start"],
@@ -1427,8 +1704,20 @@ async def scan_huggingface_model(
             )
         )
 
+    repository: dict[str, Any]
+    try:
+        repository = await repo_task
+    except Exception as exc:  # repository enrichment must never discard GGUF findings
+        repository = {
+            "files": [],
+            "indicators": [],
+            "notes": [f"Repository analysis could not be completed ({exc.__class__.__name__})."],
+        }
+    files.extend(repository.get("files") or [])
+    indicators = list(repository.get("indicators") or [])
+
     metadata = _remote_model_metadata(info, model_id)
-    notes: list[str] = []
+    notes: list[str] = list(repository.get("notes") or [])
     if skipped_gguf:
         notes.append(f"{skipped_gguf} further GGUF file(s) were not scanned (limit {MAX_REMOTE_GGUF_FILES}).")
     if skipped_modelfiles:
@@ -1441,10 +1730,15 @@ async def scan_huggingface_model(
             "templates were scanned from Hugging Face GGUF metadata when available and their tensor "
             "layout/trailing data were not verified."
         )
-    if any(file_result.get("remote") for file_result in files):
+    if any(file_result.get("format") == "gguf" and file_result.get("remote") for file_result in files):
         notes.append(
-            "Remote scans read only the GGUF header/metadata and bounded end-of-file samples; weight "
-            "payloads are not downloaded, so an otherwise clean result is INCOMPLETE."
+            "Remote GGUF scans read only the GGUF header/metadata and bounded end-of-file samples; weight "
+            "payloads are not downloaded, so an otherwise clean GGUF result is INCOMPLETE."
+        )
+    elif any(file_result.get("remote") for file_result in files):
+        notes.append(
+            "Remote repository analysis uses bounded text/header reads and never downloads model weight "
+            "payloads."
         )
     return _assemble_scan(
         kind="hf",
@@ -1453,6 +1747,7 @@ async def scan_huggingface_model(
         metadata=metadata,
         files=files,
         notes=notes,
+        indicators=indicators,
     )
 
 

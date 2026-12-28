@@ -1,6 +1,6 @@
 {
   "name": "cloudyai-model-hub-web",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "description": "Tooling for the zero-build frontend in frontend/: unit tests and syntax checks. Nothing here is bundled or shipped.",

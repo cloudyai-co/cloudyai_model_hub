@@ -583,6 +583,9 @@ function filesSection(scan, options, signal) {
         file.error ? alertBox("This file could not be scanned", file.error) : null,
         file.gguf ? ggufFacts(file) : null,
         file.modelfile ? modelfileFacts(file) : null,
+        file.details?.length
+          ? factList(file.details.map((item) => ({ label: item.label, value: item.value, mono: item.mono })))
+          : null,
         file.sha256 ? h("p", { class: "derisk-meta" }, `SHA-256 ${file.sha256}`) : null,
         incomplete.length
           ? h("ul", { class: "derisk-note-list" }, incomplete.map((item) => h("li", {}, item.message)))
@@ -637,11 +640,32 @@ function recordSection(scan) {
     { label: "Flagged files", value: (record.flagged_files || []).join(", ") || "none" },
   ]);
   const templates = record.malicious_templates || [];
+  const indicators = scan.indicators || record.indicators || [];
+  const indicatorBlock = indicators.length
+    ? h(
+        "div",
+        { class: "derisk-record-templates" },
+        subTitle("Indicators of compromise"),
+        dataTable({
+          caption: `${formatInt(indicators.length)} extracted indicator${indicators.length === 1 ? "" : "s"}`,
+          columns: [{ label: "Type" }, { label: "Value", wrap: true }, { label: "Category" }, { label: "Source", wrap: true }],
+          rows: indicators.map((item) => ({
+            cells: [
+              h("span", { class: "mono small" }, item.type || EMPTY),
+              h("code", { class: "derisk-snippet" }, item.value || EMPTY),
+              item.category || EMPTY,
+              item.source || EMPTY,
+            ],
+          })),
+        }),
+      )
+    : null;
   return h(
     "section",
     { class: "ds-section" },
     sectionHead("01", "Findings record", "Discovered model id, created/surfaced date, downloads, GGUF author and malicious templates."),
     facts,
+    indicatorBlock,
     templates.length
       ? h(
           "div",

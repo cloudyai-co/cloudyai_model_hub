@@ -4,6 +4,22 @@ All notable changes to this project are documented in this file. The format foll
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-28
+
+### Added
+
+- **JFrog-blog-level repository supply-chain analysis** for Hugging Face models. DE-risk now scans more than GGUF files and Modelfiles: any model repository is checked for malicious pickles (including payloads disguised as `.safetensors` files and PyTorch ZIP members), malformed SafeTensors headers (oversized headers, bad/unsupported dtypes, invalid/overlapping/out-of-range offsets, shape/byte mismatches, nested metadata, padding abuse, empty bodies, PNG/malformed JSON/plain text), model-card YAML frontmatter duplicate keys (`base_model`, `license`, `evil/base-model`), SQL/template/CRLF injection in metadata, SSRF and cloud-metadata probes (`169.254.169.254`, `169.254.170.2`, `metadata.google.internal`, loopback service ports 3000/6379/8500/9090/4646/8188, `sslip.io`/hex-IP hostnames), webhook/exfiltration collectors and environment-variable collection, commit-history file swaps / TOCTOU patterns (valid SafeTensors ? pickle/LFS pointer transitions, suspicious `pre-valid`/`swap-pkl` commit messages), and linked Hugging Face Space browser reconnaissance scripts (`fetch`/iframe probes to metadata/internal endpoints and collector UUIDs).
+- **Indicators of compromise** extracted and deduplicated across repository content: URLs, collector UUIDs, metadata/loopback hosts, environment-variable names, suspicious files, and history transitions. They appear in JSON, the UI, and PDF reports.
+- **Repository artifact file results** with generic detail tables and PDF/UI rendering for `metadata`, `history`, `safetensors`, `pickle`, `torch_zip`, `space_script`, `config` and `text` artifacts.
+- **Bounded commit-history analysis** through Hub commit and tree endpoints, including revision-aware Range reads for blob classification.
+- **Bounded linked-Space scanning** for public HTML/JavaScript reconnaissance pages.
+- **Synthetic repository and history tests** in `test_repo_scan.py` and `test_supply_chain.py`, covering blog techniques end to end.
+
+### Fixed
+
+- **DE-risk no longer reports "GGUF header not parsed" for huge GGUF repositories.** Real GGUF headers can exceed 14 MB because of tokenizer vocabularies/merges (for example `ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF` has ~13.9 MB headers across seven files). Remote scans now parse the first file with a larger bounded budget (24 MiB header cap, 32 MiB / 100 s per-scan budget), fetch large header chunks in parallel, reuse the bulk tokenizer arrays as a sparse layout template for sibling quantizations (both same-offset and shifted-offset layouts), and add an extra final budget of 100 s with a 180 s client timeout. All seven Muse-Glimmer files now parse their actual metadata, templates, tensor directories and weight end; trailing/padding analysis runs for every file.
+- SafeTensors/pickle/metadata analysis is stateless and bounded; pickles are inspected with `pickletools`/string analysis and never executed.
+
 ## [0.3.1] - 2026-12-27
 
 ### Fixed

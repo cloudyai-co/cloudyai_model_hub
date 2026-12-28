@@ -166,9 +166,9 @@ def _cover(scan: dict[str, Any], styles: dict[str, Any]) -> list[Any]:
         _paragraph(_mono(model_id or target, 9.5), styles["subtitle"]),
         _paragraph(
             _markup(
-                "Inspects GGUF metadata, embedded chat templates, Ollama Modelfiles, alignment "
-                "padding and trailing data, and compares embedded templates with the original "
-                "model's official template.",
+                "Inspects GGUF metadata and chat templates, Ollama Modelfiles, model cards and metadata, "
+                "SafeTensors headers, static pickle/PyTorch archive contents, repository commit history "
+                "for file-swap tests, linked browser-recon scripts, alignment padding and trailing data.",
                 "CloudySerif-Italic",
             ),
             styles["lead"],
@@ -236,7 +236,7 @@ def _cover(scan: dict[str, Any], styles: dict[str, Any]) -> list[Any]:
     flow.append(Spacer(1, 14))
     contents = [
         ("01", "Scan summary"),
-        ("02", "Files and GGUF layout"),
+        ("02", "Files, artifacts and layout"),
         ("03", "Chat templates"),
         ("04", "Official template comparison"),
         ("05", "Findings"),
@@ -416,6 +416,29 @@ def _files_section(scan: dict[str, Any], styles: dict[str, Any]) -> list[Any]:
             ("Layout complete", _markup("yes" if metadata.get("complete") else "no")),
         ]
         flow.append(_kv_table(rows, 34 * MM, CONTENT_WIDTH, styles))
+        flow.append(Spacer(1, 8))
+    for item in files:
+        if item.get("format") in {"gguf", "modelfile"}:
+            continue
+        details = item.get("details") or []
+        if not details:
+            continue
+        flow.append(
+            _paragraph(
+                _markup(f"{item.get('name')} ? {item.get('format', 'artifact')}", "CloudySans-Medium"),
+                styles["body_strong"],
+            )
+        )
+        rows = [
+            (
+                str(detail.get("label", "")),
+                _mono(str(detail.get("value", "")), 6.8)
+                if detail.get("mono")
+                else _markup(str(detail.get("value", ""))),
+            )
+            for detail in details[:14]
+        ]
+        flow.append(_kv_table(rows, 36 * MM, CONTENT_WIDTH, styles))
         flow.append(Spacer(1, 8))
     for item in files:
         if item.get("format") == "modelfile":
@@ -775,6 +798,30 @@ def _record_section(scan: dict[str, Any], styles: dict[str, Any]) -> list[Any]:
         ("Flagged files", _mono(", ".join(record.get("flagged_files") or []) or "none")),
     ]
     flow: list[Any] = [_kv_table(rows, 34 * MM, CONTENT_WIDTH, styles), Spacer(1, 8)]
+    indicators = scan.get("indicators") or record.get("indicators") or []
+    if indicators:
+        indicator_rows = []
+        for indicator in indicators[:50]:
+            indicator_rows.append(
+                [
+                    Paragraph(_markup(str(indicator.get("type", ""))), styles["cell_mono"]),
+                    Paragraph(_markup(str(indicator.get("value", ""))), styles["cell_mono"]),
+                    Paragraph(_markup(str(indicator.get("category", ""))), styles["cell"]),
+                    Paragraph(_markup(str(indicator.get("source", ""))), styles["cell_mono"]),
+                ]
+            )
+        flow.append(
+            _paragraph(_markup("Indicators of compromise", "CloudySans-Medium"), styles["body_strong"])
+        )
+        flow.append(
+            _grid_table(
+                ["Type", "Value", "Category", "Source"],
+                indicator_rows,
+                [0.15 * CONTENT_WIDTH, 0.43 * CONTENT_WIDTH, 0.18 * CONTENT_WIDTH, 0.24 * CONTENT_WIDTH],
+                styles,
+            )
+        )
+        flow.append(Spacer(1, 8))
     templates = record.get("malicious_templates") or []
     if not templates:
         flow.append(
@@ -841,6 +888,10 @@ def _verification(styles: dict[str, Any]) -> list[Any]:
         "is zeroed and bytes after the weights are dropped.",
         "Re-scan the rebuilt file. The clean copy should report no template findings, no trailing data and "
         "zeroed alignment/inter-tensor padding.",
+        "Repository checks statically inspect SafeTensors headers (bounds, overlaps, dtypes, shapes, "
+        "padding), "
+        "pickle opcodes and PyTorch ZIP members without executing them, model-card/metadata injection and "
+        "SSRF/exfiltration indicators, commit-history file swaps, and linked Space scripts.",
         "For remote scans, INCOMPLETE means only the header and bounded end-of-file samples were read; "
         "weight payloads were not downloaded or verified.",
         "DE-risk borrows concepts and rule categories from GGUF Radar (Root0ne/gguf-radar, MIT; rules and "
@@ -865,7 +916,7 @@ def _body(scan: dict[str, Any], styles: dict[str, Any]) -> list[Any]:
 
     flow: list[Any] = []
     flow += _section("01", "Scan summary", styles, _summary_section(scan, styles))
-    flow += _section("02", "Files and GGUF layout", styles, _files_section(scan, styles))
+    flow += _section("02", "Files, artifacts and layout", styles, _files_section(scan, styles))
     flow += _section("03", "Chat templates", styles, _templates_section(scan, styles))
     flow += _section("04", "Official template comparison", styles, _comparison_section(scan, styles))
     flow += _section("05", "Findings", styles, _findings_section(scan, styles))

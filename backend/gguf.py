@@ -499,6 +499,38 @@ def _parse_at(
     )
 
 
+def find_metadata_entry_start(data: bytes, key: str) -> int | None:
+    """Return the byte offset where metadata entry ``key`` starts in a partial GGUF prefix.
+
+    Used for sparse remote reads: bulk tokenizer arrays can move when metadata before them has a
+    different length (for example a draft model with extra ``general.*`` keys). Returns ``None``
+    when the entry is not reached before ``data`` ends or is not an array entry.
+    """
+    import io
+
+    reader = _Reader(io.BytesIO(data), limit=len(data))
+    try:
+        if reader.read_exact(4) != GGUF_MAGIC:
+            return None
+        version = reader.read_u32()
+        if version not in {2, 3}:
+            return None
+        reader.read_u64()
+        metadata_count = reader.read_u64()
+        if metadata_count > 10_000_000:
+            return None
+        for _ in range(metadata_count):
+            start = reader.tell()
+            entry_key = reader.read_string(1024 * 1024)
+            value_type = reader.read_u32()
+            if entry_key == key and value_type == 9:
+                return start
+            _skip_value(reader, value_type)
+    except (GGUFError, GGUFTruncatedError):
+        return None
+    return None
+
+
 def parse_gguf_stream(stream: BinaryIO, file_size: int) -> GGUFInfo:
     stream.seek(0)
     return _parse_at(_Reader(stream), file_size=file_size)

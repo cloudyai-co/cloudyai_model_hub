@@ -414,10 +414,12 @@ def analyze_local_layout(path: str | Path, info: GGUFInfo) -> dict[str, Any]:
 def analyze_remote_layout(
     info: GGUFInfo,
     *,
-    prefix: bytes,
-    tail: bytes,
-    trailing_first: bytes,
+    prefix: bytes = b"",
+    tail: bytes = b"",
+    trailing_first: bytes = b"",
     tail_start: int | None = None,
+    padding_bytes: bytes | None = None,
+    prefix_length: int | None = None,
 ) -> dict[str, Any]:
     """Analyse layout from bounded remote reads.
 
@@ -501,13 +503,17 @@ def analyze_remote_layout(
         layout["incomplete_reasons"] = incomplete
         return layout
 
-    if info.tensor_info_end < info.data_start and info.tensor_info_end < len(prefix):
+    pad_data = b""
+    if padding_bytes is not None:
+        pad_data = padding_bytes[: max(0, info.data_start - info.tensor_info_end)]
+    elif info.tensor_info_end < info.data_start and info.tensor_info_end < len(prefix):
         end = min(info.data_start, len(prefix))
         pad_data = prefix[info.tensor_info_end : end]
+    if pad_data:
         analysis = _padding_analysis(pad_data, info.tensor_info_end)
         analysis["scanned"] = len(pad_data) == max(0, info.data_start - info.tensor_info_end)
         layout["alignment_padding"] = analysis
-        if pad_data and analysis["nonzero_bytes"]:
+        if analysis["nonzero_bytes"]:
             signatures = analysis["signatures"]
             issues.append(
                 _layout_issue(

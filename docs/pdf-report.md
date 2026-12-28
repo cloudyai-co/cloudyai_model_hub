@@ -86,13 +86,13 @@ A fully documented model (the test fixture Nimbus) renders to four pages in abou
 |---|---|
 | **Cover** | Target name, verdict, risk score (0 to 100) and ruler, key facts (kind, files, templates, findings, downloads, GGUF author, base model), scan time, contents and attachment note. Batch reports show verdict counts and flagged records. |
 | **01 Scan summary** | Target, verdict, risk, scanned time, Hub/GGUF authors, created/surfaced dates, downloads, base models, counts and scan notes. |
-| **02 Files and GGUF layout** | Per-file table (format, verdict, risk, size, SHA-256) and GGUF facts (version, alignment, tensors/metadata, quantization, author, architecture, duplicate keys, completeness); Modelfile facts too. |
+| **02 Files, artifacts and layout** | Per-file table (format, verdict, risk, size, SHA-256) and GGUF facts (version, alignment, tensors/metadata, quantization, author, architecture, duplicate keys, completeness); Modelfile facts; and generic detail rows for metadata, SafeTensors, pickle/ZIP, scripts, commit history and Space scripts. |
 | **03 Chat templates** | Every embedded template with key, name, verdict, risk, SHA-256 and a visible text preview (up to 500 characters in the PDF; full text in JSON). |
 | **04 Official template comparison** | Official model, role, source files, then per-template diffs. Added lines are marked `+` in green, removed lines `-` in red, hunks in orange, context in grey; hidden characters are already escaped by the diff. Every diff line is shown in the PDF, the web view and the embedded JSON. |
 | **05 Findings** | Severity, category, file, location, description and snippet. Up to 60 findings appear in the PDF; all are in the JSON. |
 | **06 Trailing data and padding** | Weights end, alignment padding and gap totals, non-zero counts, trailing length, signatures, preview and the remote-sampling caveat. |
-| **07 Findings record** | Model id, target, verdict, created/surfaced date, downloads, Hub author, GGUF author, flagged files and a table of malicious/suspicious templates with captured previews. |
-| **08 Clean copy and verification** | How to rebuild and re-scan a clean copy, the meaning of `INCOMPLETE`, GGUF Radar attribution (MIT code; CC BY 4.0 rules/assets) and the technical-scan disclaimer. |
+| **07 Findings record** | Model id, target, verdict, created/surfaced date, downloads, Hub author, GGUF author, flagged files, indicators of compromise (URLs, hosts, collector UUIDs, environment-variable names), and a table of malicious/suspicious templates with captured previews. |
+| **08 Clean copy and verification** | How to rebuild and re-scan a clean copy, repository SafeTensors/pickle/metadata/history/Space checks, the meaning of `INCOMPLETE`, GGUF Radar attribution (MIT code; CC BY 4.0 rules/assets) and the technical-scan disclaimer. |
 
 - Content type: `application/pdf`; `Cache-Control: no-store`.
 - Download names: single scan `<model-or-file-slug>-derisk.pdf`; batch `<count>-models-derisk.pdf`.

@@ -289,8 +289,8 @@ class TestDeriskApi:
         missing = client.get("/api/derisk/scan/hf", params={"model": "nobody/none"})
         assert missing.status_code == 404
         no_gguf = client.get("/api/derisk/scan/hf", params={"model": NIMBUS})
-        assert no_gguf.status_code == 400
-        assert "No GGUF files" in _json(no_gguf)["detail"]
+        assert no_gguf.status_code == 200
+        assert any(file["format"] == "metadata" for file in _json(no_gguf)["files"])
         assert client.get("/api/derisk/scan/hf").status_code == 422
 
     def test_batch_scan_endpoint(self, client: TestClient) -> None:
