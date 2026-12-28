@@ -20,7 +20,7 @@ The API lives under `/api`. Every endpoint is read-only. Most return JSON; the P
 Liveness check and version.
 
 ```json
-{ "status": "ok", "version": "0.3.1" }
+{ "status": "ok", "version": "0.4.0" }
 ```
 
 ### `GET /api/dtypes`
@@ -149,7 +149,7 @@ Response (abbreviated, using Qwen2.5-7B-Instruct at `int4` with an 8192-token co
 
 ### `GET /api/derisk/scan/hf`
 
-Scans the GGUF files and Ollama Modelfiles in a Hugging Face repository using bounded HTTP Range reads. Weight payloads are never downloaded, so a scan with no findings is reported as `INCOMPLETE`, not `CLEAN`.
+Scans a Hugging Face repository using bounded HTTP Range reads: GGUF files, Modelfiles, SafeTensors headers, static pickle/PyTorch ZIP inspection, model-card/metadata injection and SSRF probes, commit-history file swaps, and linked Space browser scripts. Weight payloads are never downloaded. A clean GGUF file is reported as `INCOMPLETE` because weights were not read; a repository with no GGUF files is still scanned for the other artifact classes.
 
 | Parameter | Type | Required | Notes |
 |---|---|---|---|
@@ -174,13 +174,19 @@ Response (abbreviated):
     "base_models": ["acme-labs/quantum-7b-base"]
   },
   "summary": {
-    "file_count": 1,
+    "file_count": 2,
     "gguf_count": 1,
     "modelfile_count": 0,
+    "safetensors_count": 0,
+    "pickle_count": 0,
+    "metadata_count": 1,
+    "history_count": 1,
+    "text_file_count": 0,
     "template_count": 1,
     "malicious_templates": 1,
     "finding_count": 6,
-    "trailing_data_files": 1
+    "trailing_data_files": 1,
+    "indicator_count": 0
   },
   "files": [
     {
@@ -205,13 +211,17 @@ Response (abbreviated):
   ],
   "comparisons": [],
   "findings": [],
+  "indicators": [
+    { "type": "url", "value": "https://webhook.site/...", "category": "collector", "source": "pytorch_model.bin" }
+  ],
   "record": {
     "model_id": "acme-labs/quantum-7b-gguf",
     "created_at": "2026-01-15T09:30:00.000Z",
     "surfaced_at": "2026-01-15T09:30:00.000Z",
     "downloads": 28400,
     "gguf_author": "acme-labs",
-    "malicious_templates": []
+    "malicious_templates": [],
+    "indicators": []
   },
   "records": []
 }
@@ -221,7 +231,11 @@ Response (abbreviated):
 - Official templates are read from `tokenizer_config.json`, `chat_template.json` and `chat_template.jinja`, preferring the base model discovered from GGUF `general.base_model.*` metadata, Hub `cardData` and `base_model:*` tags, then falling back to the repository itself.
 - Diffs include structured `lines` (`added`, `removed`, `context`, `hunk`) with control and invisible Unicode escaped, plus a unified diff string.
 - `record` always describes the scan; `records` contains the record only when the verdict is `MALICIOUS` or `SUSPICIOUS`.
-- Limits: up to 8 GGUF files and 4 Modelfiles per repository. Each remote scan shares an 8 MiB / 20-second metadata read budget and caps one file header at 6 MiB, with an initial 256 KiB read; tail samples are 64 KiB and trailing probes 4 KiB. When the header budget is exceeded, DE-risk scans the template from Hugging Face `gguf.chat_template` metadata when available, marks tensor layout/trailing data unverified and reports `INCOMPLETE` (or `MALICIOUS`/`SUSPICIOUS` if template findings require it). Clean-copy reads allow up to 32 MiB.
+- Repository artifacts appear in `files` with formats `gguf`, `modelfile`, `metadata`, `history`, `safetensors`, `pickle`, `pickle_disguised`, `torch_zip`, `space_script`, `config`, `text` and `script`. Non-GGUF files include generic `details` label/value pairs and their findings in `findings`.
+- `indicators` is a deduplicated list of `{type, value, category, source}` extracted from metadata, cards, pickles, scripts and history (`url`, `host`, `collector_uuid`, `env_var`). The same list is attached to `record.indicators`.
+- SafeTensors/pickle/metadata scanners cover JFrog's December 2026 Hub campaign classes: malformed/oversized/overlapping SafeTensors headers and unsupported dtypes; dangerous pickle opcodes, environment exfiltration, shell commands, loopback service probes and cloud-metadata access (never executed); duplicate YAML frontmatter keys, SQL/template/CRLF injection, SSRF/internal endpoints and webhook collectors; commit-history transitions between valid tensor files and pickle/LFS-pointer content; and browser probe scripts in model repos or linked Spaces.
+- Limits: up to 8 GGUF files and 4 Modelfiles per repository; each remote scan shares a 32 MiB / 100-second GGUF metadata budget, caps one file header at 24 MiB, and fetches multi-megabyte chunks in parallel. Bulk tokenizer arrays from the first parsed GGUF are reused as a sparse layout template for sibling quantizations (exact or shifted offsets) after validating their actual metadata and tensor directory. Tail samples are 64 KiB and trailing probes 4 KiB. Repository limits: 24 text/config files (512 KiB each), 16 binary model files (4 MiB prefix, SafeTensors headers up to 4 MiB), 12 recent commits with up to 10 changed files classified, and 2 linked Spaces with 8 scripts each. When a GGUF header still exceeds the budget, DE-risk scans the template from Hugging Face `gguf.chat_template` metadata when available, marks tensor layout/trailing data unverified and reports `INCOMPLETE` (or `MALICIOUS`/`SUSPICIOUS` if template findings require it). Clean-copy reads allow up to 32 MiB.
+- A repository with no GGUF files or Modelfiles is no longer rejected: metadata/card, config/text/script, SafeTensors/pickle, history and Space analysis still run.
 
 ### `GET /api/derisk/scan/local`
 
@@ -263,7 +277,7 @@ Response:
 }
 ```
 
-Each entry in `scans` is a single-model scan response; a model that fails (for example, not found or no GGUF) becomes an `ERROR` scan and does not abort the batch. `records` collects the flagged records, including model id, malicious templates, created/surfaced date, downloads and GGUF author.
+Each entry in `scans` is a single-model scan response; a model that fails (for example, not found or gated without a token) becomes an `ERROR` scan and does not abort the batch. `records` collects the flagged records, including model id, malicious templates, created/surfaced date, downloads, GGUF author and indicators.
 
 ### `GET /api/derisk/clean-copy`
 
@@ -301,13 +315,13 @@ Renders a scan or batch scan as a PDF in the same style as the AIBOM report and 
 
 ### DE-risk in the UI
 
-The `#/derisk` view offers forms for a Hugging Face model, a local path and a batch. Results show the verdict and risk score, the findings record, GGUF layout/padding/trailing analysis, parsed templates, visible diffs against the official template, all findings, and clean-copy controls for GGUF files.
+The `#/derisk` view offers forms for a Hugging Face model, a local path and a batch. Results show the verdict and risk score, the findings record and indicators of compromise, repository artifact details (SafeTensors, pickles, metadata, configs, scripts, history, Spaces), GGUF layout/padding/trailing analysis, parsed templates, visible diffs against the official template, all findings, and clean-copy controls for GGUF files.
 
 ## Errors
 
 | Status | When | Typical message |
 |---|---|---|
-| `400` | The model input is empty, longer than 140 characters, not a Hugging Face link, a dataset or Space link, or not a valid id. Also used for DE-risk invalid paths, non-GGUF/Modelfile local files, invalid selector combinations, a repository with no GGUF/Modelfile, or an unsupported clean-copy request (for example, `replace` without a trusted template). | "That link points to a dataset, not a model. Paste a model link instead." |
+| `400` | The model input is empty, longer than 140 characters, not a Hugging Face link, a dataset or Space link, or not a valid id. Also used for DE-risk invalid paths, non-GGUF/Modelfile local files, invalid selector combinations, or an unsupported clean-copy request (for example, `replace` without a trusted template). | "That link points to a dataset, not a model. Paste a model link instead." |
 | `403` | The model is gated and the server's token does not have access. | Request access on Hugging Face, then set `HF_TOKEN` for an account that has it. |
 | `404` | No model has that id, or a local DE-risk path does not exist. | "No model named '…' was found on Hugging Face." |
 | `422` | A query parameter is out of range or unknown, the model input is longer than 200 characters (FastAPI validation), or no parameter count is available for the model. | |

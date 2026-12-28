@@ -68,8 +68,37 @@ def create_fake_hub(
     raw_status = raw_status or {}
     app = FastAPI(title="fake-hub", docs_url=None, redoc_url=None, openapi_url=None)
 
-    @app.get("/api/models/{org}/{name}/tree/main")
-    def tree(org: str, name: str) -> Any:
+    @app.get("/api/models/{org}/{name}/tree/{revision}")
+    def tree(org: str, name: str, revision: str) -> Any:
+        model_id = f"{org}/{name}"
+        entry = models.get(model_id)
+        if entry is None:
+            return JSONResponse({"error": "Not Found"}, status_code=404)
+        if revision == "main":
+            tree_path = entry["dir"] / "tree.json"
+            if not tree_path.exists():
+                return JSONResponse({"error": "Not Found"}, status_code=404)
+            return JSONResponse(json.loads(tree_path.read_text(encoding="utf-8")))
+        revision_map = entry["dir"] / "revision_trees.json"
+        if not revision_map.exists():
+            return JSONResponse({"error": "Not Found"}, status_code=404)
+        mapping = json.loads(revision_map.read_text(encoding="utf-8"))
+        if revision not in mapping:
+            return JSONResponse({"error": "Not Found"}, status_code=404)
+        return JSONResponse(mapping[revision])
+
+    @app.get("/api/models/{org}/{name}/commits/{revision}")
+    def commits(org: str, name: str, revision: str, limit: int = Query(20)) -> Any:
+        model_id = f"{org}/{name}"
+        entry = models.get(model_id)
+        commits_path = entry["dir"] / "commits.json" if entry else None
+        if not commits_path or not commits_path.exists():
+            return JSONResponse({"error": "Not Found"}, status_code=404)
+        items = json.loads(commits_path.read_text(encoding="utf-8"))
+        return JSONResponse(items[: max(1, min(limit, 100))])
+
+    @app.get("/api/spaces/{org}/{name}/tree/main")
+    def space_tree(org: str, name: str) -> Any:
         model_id = f"{org}/{name}"
         entry = models.get(model_id)
         tree_path = entry["dir"] / "tree.json" if entry else None
@@ -129,13 +158,29 @@ def create_fake_hub(
         except UnicodeDecodeError:
             return Response(content=file_path.read_bytes(), media_type="application/octet-stream")
 
-    @app.get("/{org}/{name}/resolve/main/{path:path}")
-    def resolve(org: str, name: str, path: str, request: Request) -> Any:
-        model_id = f"{org}/{name}"
+    @app.get("/spaces/{org}/{name}/resolve/{revision}/{path:path}")
+    def space_resolve(org: str, name: str, revision: str, path: str, request: Request) -> Any:
+        return _serve_resolve(f"{org}/{name}", revision, path, request)
+
+    @app.get("/{org}/{name}/resolve/{revision}/{path:path}")
+    def resolve(org: str, name: str, revision: str, path: str, request: Request) -> Any:
+        return _serve_resolve(f"{org}/{name}", revision, path, request)
+
+    def _serve_resolve(model_id: str, revision: str, path: str, request: Request) -> Any:
         entry = models.get(model_id)
         if entry is None:
             return Response(status_code=404)
-        file_path = _model_file(entry, path)
+        if revision == "main":
+            file_path = _model_file(entry, path)
+        else:
+            candidate = entry["dir"] / "revisions" / revision / path
+            directory = (entry["dir"] / "revisions" / revision).resolve()
+            resolved = candidate.resolve()
+            try:
+                resolved.relative_to(directory)
+                file_path = resolved if resolved.is_file() else None
+            except ValueError:
+                file_path = None
         if file_path is None:
             return Response(status_code=404)
         data = file_path.read_bytes()

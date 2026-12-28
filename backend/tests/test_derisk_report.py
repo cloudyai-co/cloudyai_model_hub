@@ -51,7 +51,7 @@ class TestSingleReport:
         for heading in (
             "DE-RISK SCAN",
             "Scan summary",
-            "Files and GGUF layout",
+            "Files, artifacts and layout",
             "Chat templates",
             "Official template comparison",
             "Findings",

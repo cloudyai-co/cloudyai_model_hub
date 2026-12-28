@@ -440,9 +440,12 @@ class TestHuggingFaceScan:
         assert file_result["templates"][0]["verdict"] == "CLEAN"
         assert scan["records"] == []
 
-    def test_remote_model_without_gguf_or_modelfile_is_an_error(self, hub: Any) -> None:
-        with pytest.raises(DeriskError, match="No GGUF files or Modelfile"):
-            run(scan_huggingface_model("acme-labs/nimbus-7b-instruct"))
+    def test_remote_model_without_gguf_or_modelfile_is_scanned_for_repo_artifacts(self, hub: Any) -> None:
+        scan = run(scan_huggingface_model("acme-labs/nimbus-7b-instruct"))
+        assert scan["kind"] == "hf"
+        assert scan["files"]
+        assert any(item["format"] == "metadata" for item in scan["files"])
+        assert scan["verdict"] in {"CLEAN", "INCOMPLETE", "SUSPICIOUS"}
 
     def test_model_list_parsing_and_batch(self, hub: Any) -> None:
         assert parse_model_list("a/b, c/d\n a/b; e/f") == ["a/b", "c/d", "e/f"]

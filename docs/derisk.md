@@ -1,9 +1,11 @@
-# DE-risk: GGUF, chat template and Modelfile scanning
+# DE-risk: GGUF and repository supply-chain scanning
 
 DE-risk finds malicious or unexpected behaviour hidden in the files people load as models: chat
 templates embedded in GGUF metadata, Ollama Modelfiles, alignment and inter-tensor padding, and bytes
-appended after the model weights. It also compares an embedded template with the original model's
-official template so every change is visible.
+appended after the model weights. It also inspects Hugging Face repositories at the artifact and
+metadata level: SafeTensors headers, static Python pickle/PyTorch ZIP inspection, model-card and
+metadata injection/SSRF probes, commit-history file swaps, and linked Space browser scripts, and
+compares an embedded template with the original model's official template so every change is visible.
 
 The feature borrows concepts, verdict vocabulary and rule families from
 [GGUF Radar](https://github.com/Root0ne/gguf-radar). GGUF Radar is MIT-licensed; its rules and assets
@@ -18,8 +20,20 @@ independent implementations with no added runtime dependency.
   by clean-copy template actions.
 - **Ollama Modelfiles**: `TEMPLATE`, `SYSTEM` and `MESSAGE` blocks with line and location
   information, plus a fallback plain-text scan when a file has no recognised instructions.
-- **Hugging Face repositories**: every `.gguf` file (up to 8 per repository) and Modelfile (up to 4)
-  using bounded HTTP `Range` reads. Weights are never downloaded.
+- **Hugging Face repositories**: every model repository is scanned for:
+  - GGUF files (up to 8 per repository) and Modelfiles (up to 4) using bounded HTTP `Range` reads;
+  - SafeTensors files (bounded header reads; validates declared header length, JSON, dtypes, shapes,
+    data offsets, overlaps, metadata types and padding abuse);
+  - pickle and PyTorch files (`.bin`, `.pt`, `.pth`, `.ckpt`, `.pkl`, `.pickle`, `.joblib`, and
+    pickle/ZIP content renamed to `.safetensors`) with static `pickletools`/string inspection, never
+    execution;
+  - model card / YAML frontmatter / JSON metadata and text/config/script files (injection, SSRF,
+    exfiltration indicators and duplicate keys);
+  - commit history (`commits/main` + revision trees and bounded revision blob prefixes) for
+    validation-to-loading TOCTOU swaps between tensors and pickle/LFS-pointer content;
+  - linked Spaces whose HTML/JavaScript pages probe internal services, cloud metadata endpoints or
+    collectors.
+  Weights are never downloaded.
 
 ## Verdicts
 
@@ -106,22 +120,56 @@ families using `scan_plain_text()`. Findings include a `location` such as `TEMPL
 `SYSTEM` or `MESSAGE`. Unrecognised or unclosed syntax is reported as a medium `modelfile_syntax`
 finding.
 
+## Repository and supply-chain analysis
+
+`backend/supply_chain.py` and `backend/repo_scan.py` implement the artifact classes from JFrog's
+December 2026 Hugging Face campaign report:
+
+| Area | Detection |
+|---|---|
+| Malicious pickle | Dangerous `GLOBAL`/`STACK_GLOBAL`/`REDUCE` primitives (`posix.system`, `os.system`, `builtins.exec/eval`, `subprocess`, `socket`, `urllib`, `requests`, etc.), embedded code strings, environment-variable collection (`AWS_*`, `FAL_KEY`, `HF_TOKEN`, database/Redis credentials), shell commands, cloud-metadata probes, loopback service probes and webhook exfiltration. Pickle payloads disguised as `.safetensors` files and pickle members inside PyTorch ZIP archives are detected and inspected without execution. |
+| SafeTensors parser abuse | Oversized/truncated headers, invalid UTF-8/JSON, binary/PNG garbage, unsupported or invalid dtypes (for example `I7`), invalid or out-of-range offsets, overlapping tensors, shape ? dtype byte mismatches, nested/non-string `__metadata__` values, thousands of padding entries / huge headers, empty bodies and malformed files. |
+| Model card and metadata | Duplicate YAML frontmatter keys (`base_model`, `license`, etc.), unusual keys, suspicious base-model values (`evil/base-model`, `undefined`), SQL-injection probes (`pg_sleep`, `UNION SELECT`, boolean tautologies), template-injection markers (`{{ }}`, `{% %}`, `${}`, `<% %>`, SSTI attributes), CRLF injection, and SSRF/exfiltration indicators in repository metadata and text/config files. |
+| SSRF and reconnaissance | Cloud instance metadata (`169.254.169.254`, `169.254.170.2`, `metadata.google.internal`, `metadata.goog`, `100.100.100.200`, `fd00:ec2::254`), loopback/internal ports (80, 3000, 5000, 6379, 8000, 8080, 8500, 8888, 9090, 9200, 11211, 2375, 4646, 8188), alternative/encoded hostnames (`sslip.io`, `nip.io`, hex IPs), non-HTTP schemes (gopher/dict/file/ftp) and webhook.site/requestbin/pipedream/interact.sh-style collectors. |
+| Commit history / TOCTOU | Fetches a bounded recent commit list and revision trees, classifies changed model files at both revisions with 64-byte Range reads, and flags transitions between valid SafeTensors/tensor data and pickle/ZIP content (including LFS-pointer-assisted swaps). Suspicious commit messages (`pre-valid`, `swap-pkl`, `toctou`, etc.) are also reported. |
+| Browser/Space probes | HTML/JavaScript files in model repos and linked Spaces are checked for `fetch`/XHR/iframe/WebSocket probes combined with metadata, loopback, `sslip.io` or collector endpoints, plus collector UUIDs. |
+
+Every scan returns a deduplicated `indicators` list (`url`, `host`, `collector_uuid`, `env_var`) with
+type, value, category and source. Repository artifacts appear in `files` with a `format` of
+`metadata`, `history`, `safetensors`, `pickle`, `pickle_disguised`, `torch_zip`, `space_script`,
+`config`, `text` or `script`, alongside detailed `details` label/value pairs. A repository without any
+GGUF file is scanned for these artifacts instead of being rejected.
+
+Limits per repository scan: up to 24 text/config files (512 KiB each), 16 binary model files
+(4 MiB prefix per pickle/ZIP; SafeTensors headers up to 4 MiB), 12 recent commits with up to 10 changed
+binary files classified in history, and 2 linked Spaces with up to 8 scripts each. Files outside these
+limits or unreadable/gated files produce notes rather than aborting the scan.
+
 ## Bounded remote scans
 
 Scanning a Hugging Face repository never downloads model weights:
 
 1. Fetch model metadata and the file tree normally.
 2. For each GGUF file, request `Range: bytes=0-...` in progressive steps: an initial 256 KiB, then
-   larger steps capped at 6 MiB for one file header. A whole remote scan shares an 8 MiB / 20-second
-   metadata budget. If the header is incomplete, continue until the tensor directory is parsed and
-   alignment padding is covered. When a file exceeds the budget (large tokenizer vocabularies can make
-   a real GGUF header 10 MB or more), stop reading it, scan the Hub `gguf.chat_template` metadata when
-   present, and report its tensor layout/trailing data as unverified (`INCOMPLETE` unless template
-   findings raise the verdict). Clean-copy reads still allow up to 32 MiB.
-3. Read a 64 KiB tail sample and, when trailing data exists, up to 4 KiB starting at `weights_end`.
-4. Treat inter-tensor gaps and weights as unread; report `INCOMPLETE` when no critical/high/medium
+   larger steps (multi-megabyte chunks are fetched in parallel), capped at 24 MiB for one file header.
+   A whole remote scan shares a 32 MiB / 100-second metadata budget. If the header is incomplete,
+   continue until the tensor directory is parsed and alignment padding is covered.
+3. **Sparse header reuse.** Real tokenizer metadata can make headers 10?14 MB per file (for example
+   `ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF`), while quantizations of the same base model repeat
+   the same bulk `tokenizer.ggml.tokens`/`token_type`/`merges` arrays. After parsing the first file
+   fully, sibling files fetch only their small non-bulk metadata ranges (typically tens to hundreds of
+   KiB) plus a 64 KiB probe. Exact-offset reuse validates the synthetic header; shifted-offset reuse
+   finds the target's `tokenizer.ggml.*` array start (for example a draft model with extra keys before
+   the tokenizer arrays) and validates metadata end, tensor directory end and `data_start` before
+   accepting it. Every small metadata byte, template and tensor directory record is read from the
+   target file; only the bulk tokenizer arrays are shared. A reuse note is added to `parse_notes`.
+4. If a very unusual file still exceeds the budget, fall back to bounded reads: scan the template from
+   Hugging Face `gguf.chat_template` when present, mark tensor layout/trailing data unverified and
+   report `INCOMPLETE` (or template findings raise the verdict). Clean-copy reads allow up to 32 MiB.
+5. Read a 64 KiB tail sample and, when trailing data exists, up to 4 KiB starting at `weights_end`.
+   Treat inter-tensor gaps and weights as unread; report `INCOMPLETE` when no critical/high/medium
    finding exists.
-5. For Modelfiles, fetch the raw text (bounded to 1 MB) and scan it.
+6. For Modelfiles, fetch the raw text (bounded to 1 MB) and scan it.
 
 HTTP responses may be `206 Partial Content` with `Content-Range`, or `200` if a server ignores Range
 (in which case only the requested slice of the body is used). Missing files return `None`; gated/private
@@ -159,7 +207,8 @@ Every scan includes a `record` describing:
 - `downloads`, `hub_author` and `gguf_author` (from `general.author`, `general.organization`,
   `general.creator` or `general.maintainer`);
 - `malicious_templates` with file, template key/name, verdict, categories, findings, SHA-256 and text;
-- `flagged_files` and finding counts.
+- `flagged_files`, finding counts and the deduplicated `indicators` (URLs, hosts, collector UUIDs,
+  environment-variable names).
 
 `records` contains the record only when the verdict is `MALICIOUS` or `SUSPICIOUS`. Batch scans collect
 flagged records across models in `batch.records`.
@@ -194,9 +243,16 @@ flagged records across models in `batch.records`.
 
 ## Limitations
 
-- Remote scans never read weight bytes or inter-tensor gaps, and a clean remote result is `INCOMPLETE`.
+- Remote GGUF scans never read weight bytes or inter-tensor gaps, and a clean remote GGUF result is
+  `INCOMPLETE`. Repository files/pickles are read only up to their bounded scan prefix; a clean result
+  is structural, not a guarantee.
 - The parser supports GGUF versions 2 and 3 (the versions supported by llama.cpp's current reference
   reader). Version 1 is rejected with a clear error.
+- Sparse header reuse shares bulk tokenizer arrays from the first parsed file after validating the
+  target's small metadata and tensor directory; it does not download or compare every token/merge
+  string in sibling quantizations.
+- Pickle inspection is static and bounded: it does not execute code, and payloads using unusual
+  opcodes or compression outside the read prefix may require local analysis.
 - Tensor byte sizes cover the ggml quantization types in `GGUF_BLOCK_INFO`; unknown types stop
   clean-copy generation.
 - Rules are heuristics. They aim to catch common malicious templates and hidden payload patterns, not

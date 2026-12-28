@@ -263,13 +263,19 @@ async def fetch_config(model_id: str, token: str | None = None) -> dict[str, Any
     return data if isinstance(data, dict) else None
 
 
-async def fetch_file_tree(model_id: str, token: str | None = None) -> list[dict[str, Any]] | None:
-    """Recursive file listing of the default branch, following pagination (bounded)."""
-    key = ("tree", model_id, _token_fingerprint(token))
+async def fetch_file_tree(
+    model_id: str,
+    token: str | None = None,
+    *,
+    revision: str = "main",
+) -> list[dict[str, Any]] | None:
+    """Recursive file listing of a revision, following pagination (bounded)."""
+    key = ("tree", model_id, _token_fingerprint(token), revision)
     cached = _cache.get(key)
     if cached is not None:
         return cached
-    url: str | None = f"{hub_base_url()}/api/models/{model_id}/tree/main"
+    safe_revision = quote(revision, safe="")
+    url: str | None = f"{hub_base_url()}/api/models/{model_id}/tree/{safe_revision}"
     params: dict[str, Any] | None = {"recursive": "true"}
     entries: list[dict[str, Any]] = []
     try:
@@ -289,6 +295,59 @@ async def fetch_file_tree(model_id: str, token: str | None = None) -> list[dict[
         return None
     _cache.set(key, entries)
     return entries
+
+
+async def fetch_space_tree(space_id: str, token: str | None = None) -> list[dict[str, Any]] | None:
+    """Recursive file listing of a public Space's main branch (bounded)."""
+    key = ("space_tree", space_id, _token_fingerprint(token))
+    cached = _cache.get(key)
+    if cached is not None:
+        return cached
+    url: str | None = f"{hub_base_url()}/api/spaces/{space_id}/tree/main"
+    params: dict[str, Any] | None = {"recursive": "true"}
+    entries: list[dict[str, Any]] = []
+    try:
+        for _ in range(MAX_TREE_PAGES):
+            if url is None:
+                break
+            response = await _get(url, token, params)
+            if response.status_code != 200:
+                return None
+            page = response.json()
+            if not isinstance(page, list):
+                return None
+            entries.extend(item for item in page if isinstance(item, dict))
+            url = response.links.get("next", {}).get("url")
+            params = None
+    except (HubUnavailableError, ValueError):
+        return None
+    _cache.set(key, entries)
+    return entries
+
+
+async def fetch_commits(
+    model_id: str,
+    token: str | None = None,
+    *,
+    revision: str = "main",
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    """Recent commits on a repository branch (newest first)."""
+    key = ("commits", model_id, _token_fingerprint(token), revision, limit)
+    cached = _cache.get(key)
+    if cached is not None:
+        return cached
+    safe_revision = quote(revision, safe="")
+    response = await _get(
+        f"{hub_base_url()}/api/models/{model_id}/commits/{safe_revision}",
+        token,
+        params={"limit": limit},
+    )
+    _raise_for_model_response(response, model_id)
+    data = response.json()
+    items = [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+    _cache.set(key, items)
+    return items
 
 
 async def fetch_bundle(model_id: str, token: str | None = None, *, include_files: bool = True) -> ModelBundle:
@@ -334,8 +393,15 @@ class RangeResult:
     status: int
 
 
-def _resolve_url(model_id: str, path: str) -> str:
-    return f"{hub_base_url()}/{model_id}/resolve/main/{quote(path, safe='/')}"
+def _resolve_url(
+    model_id: str,
+    path: str,
+    revision: str = "main",
+    repo_type: str = "models",
+) -> str:
+    prefix = f"spaces/{model_id}" if repo_type == "spaces" else model_id
+    safe_revision = quote(revision, safe="")
+    return f"{hub_base_url()}/{prefix}/resolve/{safe_revision}/{quote(path, safe='/')}"
 
 
 async def fetch_range(
@@ -344,6 +410,9 @@ async def fetch_range(
     start: int,
     end: int,
     token: str | None = None,
+    *,
+    revision: str = "main",
+    repo_type: str = "models",
 ) -> RangeResult | None:
     """Fetch the inclusive byte range ``start..end`` of one repository file.
 
@@ -356,12 +425,21 @@ async def fetch_range(
     requested = end - start + 1
     if requested > MAX_RANGE_BYTES:
         raise ValueError(f"Byte range exceeds the {MAX_RANGE_BYTES}-byte limit")
-    cache_key = ("range", model_id, path, start, end, _token_fingerprint(token))
+    cache_key = (
+        "range",
+        repo_type,
+        model_id,
+        path,
+        start,
+        end,
+        _token_fingerprint(token),
+        revision,
+    )
     cached = _cache.get(cache_key)
     if cached is not None:
         return cached
     response = await _get(
-        _resolve_url(model_id, path),
+        _resolve_url(model_id, path, revision, repo_type),
         token,
         headers={"Range": f"bytes={start}-{end}", "Accept": "*/*"},
     )
